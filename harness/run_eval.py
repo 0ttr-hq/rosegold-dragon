@@ -13,6 +13,7 @@ import subprocess
 import sys
 import time
 from pathlib import Path
+from typing import IO
 
 
 HARNESS_DIR = Path(__file__).resolve().parent
@@ -64,7 +65,7 @@ def compose_cmd(docker_cmd: str, *args: str) -> list[str]:
     ]
 
 
-def wait_for_server_ready(
+def wait_for_docker_server_ready(
     docker_cmd: str,
     env: dict[str, str],
     timeout_seconds: int,
@@ -87,6 +88,68 @@ def wait_for_server_ready(
     raise TimeoutError(
         f"Minecraft server did not log 'Done (' within {timeout_seconds} seconds."
     )
+
+
+def write_native_server_files(data_dir: Path, seed_value: str, port: int) -> None:
+    (data_dir / "eula.txt").write_text("eula=true\n", encoding="utf-8")
+    properties = "\n".join(
+        [
+            f"level-seed={seed_value}",
+            f"server-port={port}",
+            "server-ip=127.0.0.1",
+            "online-mode=false",
+            "difficulty=normal",
+            "spawn-protection=0",
+            "max-tick-time=-1",
+            "view-distance=8",
+            "simulation-distance=8",
+        ]
+    )
+    (data_dir / "server.properties").write_text(properties + "\n", encoding="utf-8")
+
+
+def wait_for_native_server_ready(
+    proc: subprocess.Popen[str],
+    log_path: Path,
+    timeout_seconds: int,
+) -> None:
+    deadline = time.monotonic() + timeout_seconds
+    while time.monotonic() < deadline:
+        if proc.poll() is not None:
+            raise RuntimeError(
+                f"Native Minecraft server exited early with code {proc.returncode}. See {log_path}."
+            )
+        if log_path.is_file():
+            content = log_path.read_text(encoding="utf-8", errors="replace")
+            if "Done (" in content:
+                return
+        time.sleep(1.0)
+
+    raise TimeoutError(
+        f"Native Minecraft server did not log 'Done (' within {timeout_seconds} seconds."
+    )
+
+
+def stop_native_server(proc: subprocess.Popen[str]) -> None:
+    if proc.poll() is not None:
+        return
+    try:
+        if proc.stdin is not None and not proc.stdin.closed:
+            proc.stdin.write("stop\n")
+            proc.stdin.flush()
+    except OSError:
+        pass
+    try:
+        proc.wait(timeout=15)
+        return
+    except subprocess.TimeoutExpired:
+        pass
+    proc.terminate()
+    try:
+        proc.wait(timeout=10)
+    except subprocess.TimeoutExpired:
+        proc.kill()
+        proc.wait(timeout=5)
 
 
 def copy_advancements(data_dir: Path, out_dir: Path) -> Path | None:
@@ -138,7 +201,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--milestone",
         default="M0",
-        help="Target milestone (default: M0)",
+        help="Target milestone (M0 or M1, default: M0)",
     )
     parser.add_argument(
         "--timeout",
@@ -159,14 +222,31 @@ def build_parser() -> argparse.ArgumentParser:
         help="Output directory for trace, logs, and scorecard",
     )
     parser.add_argument(
+        "--server-mode",
+        choices=["docker", "native"],
+        default="docker",
+        help="Server launch mode: docker or native (default: docker)",
+    )
+    parser.add_argument(
         "--docker-cmd",
         default="docker",
-        help="Docker CLI command (default: docker)",
+        help="Docker CLI command when --server-mode=docker (default: docker)",
+    )
+    parser.add_argument(
+        "--java-bin",
+        default="java",
+        help="Java executable when --server-mode=native (default: java)",
+    )
+    parser.add_argument(
+        "--server-jar",
+        type=Path,
+        default=None,
+        help="Path to vanilla Minecraft server.jar when --server-mode=native",
     )
     parser.add_argument(
         "--keep-server",
         action="store_true",
-        help="Leave the evaluation container running after the episode ends",
+        help="Leave the evaluation server running after the episode ends",
     )
     return parser
 
@@ -174,6 +254,20 @@ def build_parser() -> argparse.ArgumentParser:
 def main(argv: list[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
+
+    if args.server_mode == "native":
+        if args.server_jar is None:
+            print(
+                "Error: --server-jar is required when --server-mode=native.",
+                file=sys.stderr,
+            )
+            return 2
+        server_jar = args.server_jar.resolve()
+        if not server_jar.is_file():
+            print(f"Error: server jar not found at {server_jar}.", file=sys.stderr)
+            return 2
+    else:
+        server_jar = None
 
     seed_label, seed_value = resolve_seed(args.seed_id, args.seed)
     timestamp = dt.datetime.now(dt.timezone.utc).strftime("%Y%m%dT%H%M%SZ")
@@ -197,33 +291,57 @@ def main(argv: list[str] | None = None) -> int:
     env["MC_SEED"] = seed_value
 
     compose_started = False
+    native_proc: subprocess.Popen[str] | None = None
+    native_log_fh: IO[str] | None = None
+
     try:
-        # Ensure any stale compose container is stopped before wiping data.
-        subprocess.run(
-            compose_cmd(args.docker_cmd, "down", "-v"),
-            env=env,
-            capture_output=True,
-            text=True,
-            check=False,
-        )
-        wipe_data_dir(DATA_DIR)
-
-        up_proc = subprocess.run(
-            compose_cmd(args.docker_cmd, "up", "-d"),
-            env=env,
-            capture_output=True,
-            text=True,
-            check=False,
-        )
-        if up_proc.returncode != 0:
-            print(up_proc.stdout, file=sys.stderr)
-            print(up_proc.stderr, file=sys.stderr)
-            raise RuntimeError(
-                f"docker compose up failed with exit code {up_proc.returncode}"
+        if args.server_mode == "docker":
+            # Ensure any stale compose container is stopped before wiping data.
+            subprocess.run(
+                compose_cmd(args.docker_cmd, "down", "-v"),
+                env=env,
+                capture_output=True,
+                text=True,
+                check=False,
             )
-        compose_started = True
+            wipe_data_dir(DATA_DIR)
 
-        wait_for_server_ready(args.docker_cmd, env, args.timeout)
+            up_proc = subprocess.run(
+                compose_cmd(args.docker_cmd, "up", "-d"),
+                env=env,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            if up_proc.returncode != 0:
+                print(up_proc.stdout, file=sys.stderr)
+                print(up_proc.stderr, file=sys.stderr)
+                raise RuntimeError(
+                    f"docker compose up failed with exit code {up_proc.returncode}"
+                )
+            compose_started = True
+            wait_for_docker_server_ready(args.docker_cmd, env, args.timeout)
+        else:
+            wipe_data_dir(DATA_DIR)
+            write_native_server_files(DATA_DIR, seed_value, args.port)
+            server_log_path = out_dir / "server.log"
+            native_log_fh = server_log_path.open("w", encoding="utf-8")
+            native_cmd = [
+                args.java_bin,
+                "-Xmx2G",
+                "-jar",
+                str(server_jar),
+                "nogui",
+            ]
+            native_proc = subprocess.Popen(
+                native_cmd,
+                cwd=str(DATA_DIR),
+                stdin=subprocess.PIPE,
+                stdout=native_log_fh,
+                stderr=subprocess.STDOUT,
+                text=True,
+            )
+            wait_for_native_server_ready(native_proc, server_log_path, args.timeout)
 
         bot_cmd = [
             str(binary_path),
@@ -241,6 +359,8 @@ def main(argv: list[str] | None = None) -> int:
             str(out_dir),
         ]
 
+        bot_returncode: int | None = None
+        bot_timed_out = False
         try:
             bot_proc = subprocess.run(
                 bot_cmd,
@@ -250,11 +370,21 @@ def main(argv: list[str] | None = None) -> int:
                 timeout=args.timeout,
                 check=False,
             )
+            bot_returncode = bot_proc.returncode
             (out_dir / "bot.stdout.log").write_text(bot_proc.stdout, encoding="utf-8")
             (out_dir / "bot.stderr.log").write_text(bot_proc.stderr, encoding="utf-8")
         except subprocess.TimeoutExpired as exc:
-            stdout_text = exc.stdout if isinstance(exc.stdout, str) else (exc.stdout.decode("utf-8", "replace") if exc.stdout else "")
-            stderr_text = exc.stderr if isinstance(exc.stderr, str) else (exc.stderr.decode("utf-8", "replace") if exc.stderr else "")
+            bot_timed_out = True
+            stdout_text = (
+                exc.stdout
+                if isinstance(exc.stdout, str)
+                else (exc.stdout.decode("utf-8", "replace") if exc.stdout else "")
+            )
+            stderr_text = (
+                exc.stderr
+                if isinstance(exc.stderr, str)
+                else (exc.stderr.decode("utf-8", "replace") if exc.stderr else "")
+            )
             (out_dir / "bot.stdout.log").write_text(stdout_text, encoding="utf-8")
             (out_dir / "bot.stderr.log").write_text(
                 stderr_text + f"\nTimed out after {args.timeout} seconds.\n",
@@ -289,6 +419,33 @@ def main(argv: list[str] | None = None) -> int:
         if grade_proc.stderr:
             print(grade_proc.stderr, end="", file=sys.stderr)
 
+        score_data = None
+        if score_path.is_file():
+            try:
+                score_data = json.loads(score_path.read_text(encoding="utf-8"))
+            except json.JSONDecodeError:
+                score_data = None
+
+        manifest = {
+            "timestamp": timestamp,
+            "milestone": args.milestone.strip().upper(),
+            "seed_id": seed_label,
+            "seed": seed_value,
+            "server_mode": args.server_mode,
+            "port": args.port,
+            "model_url": args.model_url,
+            "model": args.model,
+            "bot_returncode": bot_returncode,
+            "bot_timed_out": bot_timed_out,
+            "passed": bool(score_data.get("passed")) if isinstance(score_data, dict) else False,
+            "trace": str(trace_path),
+            "score": str(score_path),
+            "advancements_dir": str(advancements_dir) if advancements_dir else None,
+        }
+        (out_dir / "manifest.json").write_text(
+            json.dumps(manifest, indent=2) + "\n", encoding="utf-8"
+        )
+
         return grade_proc.returncode
     finally:
         if compose_started and not args.keep_server:
@@ -299,6 +456,10 @@ def main(argv: list[str] | None = None) -> int:
                 text=True,
                 check=False,
             )
+        if native_proc is not None and not args.keep_server:
+            stop_native_server(native_proc)
+        if native_log_fh is not None:
+            native_log_fh.close()
 
 
 if __name__ == "__main__":

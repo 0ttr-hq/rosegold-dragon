@@ -1,0 +1,16 @@
+{
+  "timestamp": "20261223T013736Z",
+  "milestone": "M1",
+  "seed_id": "forest-plains-01",
+  "seed": "1001",
+  "server_mode": "native",
+  "port": 25585,
+  "model_url": "http://127.0.0.1:10101/inference/v1",
+  "model": "hf:unsloth/Qwen3.5-9B-GGUF/Qwen3.5-9B-Q4_K_M.gguf",
+  "bot_returncode": 0,
+  "bot_timed_out": false,
+  "passed": true,
+  "trace": "/home/tessa/rosegold-dragon-m1/runs/m1-qwen3.5-9b-forest-plains-01/trace.jsonl",
+  "score": "/home/tessa/rosegold-dragon-m1/runs/m1-qwen3.5-9b-forest-plains-01/score.json",
+  "advancements_dir": null
+}

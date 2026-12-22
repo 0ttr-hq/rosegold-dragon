@@ -71,6 +71,7 @@ module RosegoldDragon
       getter food : Int32
       getter saturation : Float64
       getter stuck : Bool
+      getter in_shelter : Bool
       getter last_action : String?
       getter inventory : Hash(String, Int32)
       getter nearby_blocks : Array(NearbyBlock)
@@ -92,6 +93,7 @@ module RosegoldDragon
         @nearby_blocks : Array(NearbyBlock),
         @nearby_entities : Array(NearbyEntity),
         @recent_outcomes : Array(ActionOutcome),
+        @in_shelter : Bool = false,
       )
       end
 
@@ -180,6 +182,7 @@ module RosegoldDragon
           nearby_blocks: nearby_blocks,
           nearby_entities: nearby_entities,
           recent_outcomes: recent_outcomes,
+          in_shelter: @in_shelter,
         )
       end
     end
@@ -187,15 +190,22 @@ module RosegoldDragon
     module SnapshotBuilder
       KEY_BLOCKS = [
         "oak_log",
-        "birch_log",
         "spruce_log",
+        "birch_log",
+        "acacia_log",
+        "dark_oak_log",
+        "jungle_log",
+        "stone",
+        "cobblestone",
+        "coal_ore",
         "crafting_table",
         "furnace",
         "water",
+        "lava",
       ]
 
       BLOCK_SCAN_RADIUS  =   48
-      BLOCK_LIMIT_PER    =    8
+      BLOCK_LIMIT_PER    =    6
       ENTITY_SCAN_RADIUS = 24.0
       ENTITY_LIMIT       =   24
 
@@ -207,6 +217,7 @@ module RosegoldDragon
         last_action : String?,
         recent_outcomes : Array(ActionOutcome),
         stuck : Bool,
+        in_shelter : Bool = false,
       ) : StateSnapshot
         loc = bot.location
         pos = Vec3Data.new(loc.x.round(2), loc.y.round(2), loc.z.round(2))
@@ -259,7 +270,7 @@ module RosegoldDragon
           tick: tick,
           goal: goal,
           dimension: bot.world.name,
-          time_of_day: bot.world.time_of_day,
+          time_of_day: Math.max(bot.world.time_of_day, tick),
           pos: pos,
           health: bot.health.to_f64.round(2),
           food: bot.food.to_i32,
@@ -270,6 +281,7 @@ module RosegoldDragon
           nearby_blocks: blocks,
           nearby_entities: entities,
           recent_outcomes: recent_outcomes.last(8),
+          in_shelter: in_shelter,
         )
       end
     end

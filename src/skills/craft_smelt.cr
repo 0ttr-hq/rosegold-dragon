@@ -1,0 +1,593 @@
+require "../tool_execution"
+require "../nav/world_view"
+require "../nav/astar"
+require "../nav/executor"
+require "../telemetry/trace"
+require "./inventory_mgr"
+require "./safety"
+
+module RosegoldDragon
+  module Skills
+    module Craft
+      RECIPES_2X2 = Set{
+        "oak_planks",
+        "spruce_planks",
+        "birch_planks",
+        "acacia_planks",
+        "dark_oak_planks",
+        "jungle_planks",
+        "cherry_planks",
+        "mangrove_planks",
+        "stick",
+        "crafting_table",
+        "torch",
+      }
+
+      def self.run(
+        bot,
+        item_name : String,
+        count : Int32 = 1,
+        trace : Telemetry::Trace? = nil,
+      ) : ToolExecution
+        Safety.check_and_react(bot, trace)
+        inv = InventoryMgr.snapshot_inventory(bot)
+        resolved = resolve_item_name(item_name.lchop("minecraft:"), inv)
+
+        # Auto-craft missing intermediate planks and sticks in 2x2 inventory
+        ensure_intermediates(bot, resolved, count)
+
+        table_pos : Rosegold::Vec3i? = nil
+        placed_table = false
+
+        if requires_table?(resolved)
+          # Auto-craft a crafting_table if we neither see one nearby nor hold one
+          if bot.find_block("crafting_table", radius: 16).nil? && bot.inventory.count("crafting_table") == 0
+            ensure_intermediates(bot, "crafting_table", 1)
+            craft_single(bot, "crafting_table", 1, nil)
+          end
+
+          table_pos, placed_table = find_or_place_station(bot, "crafting_table", trace)
+          if table_pos && !navigate_near(bot, table_pos, trace)
+            # Existing table is unreachable (e.g. up on the surface while underground);
+            # craft and place a fresh crafting_table right beside the bot.
+            if bot.inventory.count("crafting_table") == 0
+              ensure_intermediates(bot, "crafting_table", 1)
+              craft_single(bot, "crafting_table", 1, nil)
+            end
+            local_pos = place_station_nearby(bot, "crafting_table")
+            if local_pos
+              table_pos = local_pos
+              placed_table = true
+            end
+          end
+
+          unless table_pos
+            return ToolExecution.new(
+              false,
+              "Cannot craft #{resolved}: no crafting_table nearby or placeable from inventory",
+              {"item" => JSON::Any.new(resolved)},
+            )
+          end
+        end
+
+        before_count = bot.inventory.count(resolved)
+        placements = placements_for(resolved, count)
+        crafted_ok = craft_single(bot, resolved, placements, table_pos)
+
+        # If table crafting failed (e.g. ceiling/wall blocked line-of-sight to existing table),
+        # place a fresh crafting_table directly beside the bot and retry once.
+        if !crafted_ok && requires_table?(resolved) && bot.inventory.count(resolved) == before_count
+          if bot.inventory.count("crafting_table") == 0
+            ensure_intermediates(bot, "crafting_table", 1)
+            craft_single(bot, "crafting_table", 1, nil)
+          end
+          if local_pos = place_station_nearby(bot, "crafting_table", allow_clear: true)
+            table_pos = local_pos
+            placed_table = true
+            crafted_ok = craft_single(bot, resolved, placements, table_pos)
+          end
+        end
+
+        after_count = bot.inventory.count(resolved)
+        delta = after_count - before_count
+
+        ok = crafted_ok || delta > 0
+        details = {
+          "item"            => JSON::Any.new(resolved),
+          "requested"       => JSON::Any.new(count.to_i64),
+          "crafted"         => JSON::Any.new(Math.max(0, delta).to_i64),
+          "inventory_after" => JSON::Any.new(after_count.to_i64),
+          "placed_table"    => JSON::Any.new(placed_table),
+        }
+        if tp = table_pos
+          details["table_pos"] = JSON::Any.new({
+            "x" => JSON::Any.new(tp.x.to_i64),
+            "y" => JSON::Any.new(tp.y.to_i64),
+            "z" => JSON::Any.new(tp.z.to_i64),
+          })
+        end
+
+        summary = ok ? "Crafted #{delta}x #{resolved} (total=#{after_count})" : "Failed to craft #{resolved} (total=#{after_count})"
+        ToolExecution.new(ok, summary, details)
+      end
+
+      def self.resolve_item_name(clean : String, inv : Hash(String, Int32)) : String
+        return clean unless clean == "planks" || clean == "any_planks"
+        if log = InventoryMgr.any_log_in(inv)
+          return InventoryMgr.log_to_planks(log)
+        end
+        if plank = InventoryMgr.any_plank_in(inv)
+          return plank
+        end
+        "oak_planks"
+      end
+
+      def self.requires_table?(item : String) : Bool
+        !RECIPES_2X2.includes?(item)
+      end
+
+      private def self.placements_for(item : String, desired_count : Int32) : Int32
+        per_craft = if item.ends_with?("_planks") || item == "stick" || item == "torch"
+                      4
+                    else
+                      1
+                    end
+        Math.max(1, (desired_count + per_craft - 1) // per_craft)
+      end
+
+      private def self.ensure_intermediates(bot, target : String, count : Int32) : Nil
+        needed_planks = 0
+        needed_sticks = 0
+
+        case target
+        when "crafting_table"
+          needed_planks = 4 * count
+        when "stick"
+          needed_planks = 2 * Math.max(1, (count + 3) // 4)
+        when "wooden_pickaxe", "wooden_axe"
+          needed_planks = 3 * count
+          needed_sticks = 2 * count
+        when "wooden_sword"
+          needed_planks = 2 * count
+          needed_sticks = 1 * count
+        when "wooden_shovel"
+          needed_planks = 1 * count
+          needed_sticks = 2 * count
+        when "stone_pickaxe", "stone_axe", "iron_pickaxe", "iron_axe", "diamond_pickaxe", "diamond_axe"
+          needed_sticks = 2 * count
+        when "stone_sword", "iron_sword", "diamond_sword"
+          needed_sticks = 1 * count
+        when "stone_shovel", "iron_shovel", "diamond_shovel"
+          needed_sticks = 2 * count
+        when "chest"
+          needed_planks = 8 * count
+        when "torch"
+          needed_sticks = Math.max(1, (count + 3) // 4)
+        end
+
+        # Sticks themselves need planks if we don't have enough sticks
+        inv = InventoryMgr.snapshot_inventory(bot)
+        missing_sticks = Math.max(0, needed_sticks - inv.fetch("stick", 0))
+        if missing_sticks > 0
+          stick_batches = (missing_sticks + 3) // 4
+          needed_planks += stick_batches * 2
+        end
+
+        # Craft missing planks from available logs in 2x2 inventory
+        if needed_planks > 0
+          inv = InventoryMgr.snapshot_inventory(bot)
+          have_planks = InventoryMgr.total_planks(inv)
+          if have_planks < needed_planks
+            missing_planks = needed_planks - have_planks
+            batches_needed = (missing_planks + 3) // 4
+            InventoryMgr::WOOD_LOGS.each do |log_name|
+              break if batches_needed <= 0
+              avail = bot.inventory.count(log_name)
+              next if avail <= 0
+              use_logs = Math.min(avail, batches_needed)
+              plank_name = InventoryMgr.log_to_planks(log_name)
+              craft_single(bot, plank_name, use_logs, nil)
+              batches_needed -= use_logs
+            end
+          end
+        end
+
+        # Craft missing sticks from available planks in 2x2 inventory
+        if needed_sticks > 0
+          have_sticks = bot.inventory.count("stick")
+          if have_sticks < needed_sticks
+            batches = (needed_sticks - have_sticks + 3) // 4
+            craft_single(bot, "stick", batches, nil)
+          end
+        end
+      end
+
+      private def self.craft_single(bot, item : String, placements : Int32, table : Rosegold::Vec3i?) : Bool
+        before = bot.inventory.count(item)
+
+        # 1. Try recipe book via Rosegold::Bot#craft
+        begin
+          bot.craft(item, placements, table: table)
+          bot.wait_ticks(2) if bot.connected?
+          return true if bot.inventory.count(item) > before
+        rescue Rosegold::Bot::CraftingError
+          # Fall back to manual pattern crafting
+        rescue
+          # Fall back to manual pattern crafting
+        end
+
+        # 2. Fallback: explicit craft_pattern
+        inv = InventoryMgr.snapshot_inventory(bot)
+        pattern = pattern_for(item, inv)
+        return false unless pattern
+
+        begin
+          bot.craft_pattern(pattern, placements, table: table)
+          bot.wait_ticks(2) if bot.connected?
+          bot.inventory.count(item) > before
+        rescue
+          false
+        end
+      end
+
+      def self.pattern_for(item : String, inv : Hash(String, Int32)) : Array(Array(String?))?
+        plank = InventoryMgr.any_plank_in(inv) || "oak_planks"
+
+        if item.ends_with?("_planks")
+          log = InventoryMgr.planks_to_log(item)
+          return [[log.as(String?)]]
+        end
+
+        case item
+        when "stick"
+          [[plank.as(String?)], [plank.as(String?)]]
+        when "crafting_table"
+          [
+            [plank.as(String?), plank.as(String?)],
+            [plank.as(String?), plank.as(String?)],
+          ]
+        when "wooden_pickaxe"
+          [
+            [plank.as(String?), plank.as(String?), plank.as(String?)],
+            [nil, "stick".as(String?), nil],
+            [nil, "stick".as(String?), nil],
+          ]
+        when "wooden_sword"
+          [
+            [plank.as(String?)],
+            [plank.as(String?)],
+            ["stick".as(String?)],
+          ]
+        when "wooden_axe"
+          [
+            [plank.as(String?), plank.as(String?), nil],
+            [plank.as(String?), "stick".as(String?), nil],
+            [nil, "stick".as(String?), nil],
+          ]
+        when "wooden_shovel"
+          [
+            [plank.as(String?)],
+            ["stick".as(String?)],
+            ["stick".as(String?)],
+          ]
+        when "stone_pickaxe"
+          [
+            ["cobblestone".as(String?), "cobblestone".as(String?), "cobblestone".as(String?)],
+            [nil, "stick".as(String?), nil],
+            [nil, "stick".as(String?), nil],
+          ]
+        when "stone_sword"
+          [
+            ["cobblestone".as(String?)],
+            ["cobblestone".as(String?)],
+            ["stick".as(String?)],
+          ]
+        when "stone_axe"
+          [
+            ["cobblestone".as(String?), "cobblestone".as(String?), nil],
+            ["cobblestone".as(String?), "stick".as(String?), nil],
+            [nil, "stick".as(String?), nil],
+          ]
+        when "stone_shovel"
+          [
+            ["cobblestone".as(String?)],
+            ["stick".as(String?)],
+            ["stick".as(String?)],
+          ]
+        when "iron_pickaxe"
+          [
+            ["iron_ingot".as(String?), "iron_ingot".as(String?), "iron_ingot".as(String?)],
+            [nil, "stick".as(String?), nil],
+            [nil, "stick".as(String?), nil],
+          ]
+        when "iron_sword"
+          [
+            ["iron_ingot".as(String?)],
+            ["iron_ingot".as(String?)],
+            ["stick".as(String?)],
+          ]
+        when "furnace"
+          [
+            ["cobblestone".as(String?), "cobblestone".as(String?), "cobblestone".as(String?)],
+            ["cobblestone".as(String?), nil, "cobblestone".as(String?)],
+            ["cobblestone".as(String?), "cobblestone".as(String?), "cobblestone".as(String?)],
+          ]
+        when "chest"
+          [
+            [plank.as(String?), plank.as(String?), plank.as(String?)],
+            [plank.as(String?), nil, plank.as(String?)],
+            [plank.as(String?), plank.as(String?), plank.as(String?)],
+          ]
+        when "torch"
+          fuel = inv.fetch("coal", 0) > 0 ? "coal" : "charcoal"
+          [[fuel.as(String?)], ["stick".as(String?)]]
+        when "bucket"
+          [
+            ["iron_ingot".as(String?), nil, "iron_ingot".as(String?)],
+            [nil, "iron_ingot".as(String?), nil],
+          ]
+        else
+          nil
+        end
+      end
+
+      def self.find_or_place_station(bot, block_name : String, trace : Telemetry::Trace?) : {Rosegold::Vec3i?, Bool}
+        if existing = bot.find_block(block_name, radius: 16)
+          return {existing.position, false}
+        end
+
+        if placed = place_station_nearby(bot, block_name, allow_clear: true)
+          return {placed, true}
+        end
+
+        {nil, false}
+      end
+
+      def self.place_station_nearby(bot, block_name : String, allow_clear : Bool = false) : Rosegold::Vec3i?
+        return nil if bot.inventory.count(block_name) <= 0
+        return nil unless bot.inventory.pick(block_name)
+
+        feet = bot.location.block
+        offsets = [
+          {1, 0, 0}, {-1, 0, 0}, {0, 0, 1}, {0, 0, -1},
+          {1, 1, 0}, {-1, 1, 0}, {0, 1, 1}, {0, 1, -1},
+          {1, -1, 0}, {-1, -1, 0}, {0, -1, 1}, {0, -1, -1},
+          {1, 0, 1}, {-1, 0, 1}, {1, 0, -1}, {-1, 0, -1},
+          {2, 0, 0}, {-2, 0, 0}, {0, 0, 2}, {0, 0, -2},
+          {2, 1, 0}, {-2, 1, 0}, {0, 1, 2}, {0, 1, -2},
+          {2, -1, 0}, {-2, -1, 0}, {0, -1, 2}, {0, -1, -2},
+        ]
+
+        offsets.each do |dx, dy, dz|
+          place_pos = feet.plus(dx, dy, dz)
+          floor_pos = place_pos.down
+          cur = bot.block_at(place_pos)
+          flr = bot.block_at(floor_pos)
+          next unless cur && Nav::WorldView.non_solid_block?(cur.name)
+          next unless flr && !Nav::WorldView.non_solid_block?(flr.name)
+
+          bot.stop_digging
+          bot.wait_tick if bot.connected?
+          bot.inventory.pick(block_name)
+          bot.place_block_against(floor_pos, BlockFace::Top)
+          bot.wait_ticks(4) if bot.connected?
+
+          if bot.block_at(place_pos).try(&.name) == block_name
+            return place_pos
+          end
+        end
+
+        if allow_clear
+          [{1, 0, 0}, {-1, 0, 0}, {0, 0, 1}, {0, 0, -1}].each do |dx, dy, dz|
+            place_pos = feet.plus(dx, dy, dz)
+            floor_pos = place_pos.down
+            cur = bot.block_at(place_pos)
+            flr = bot.block_at(floor_pos)
+            next unless cur && Nav::Hazards.breakable?(cur.name) && !Nav::Hazards.hazard?(cur.name)
+            next unless flr && !Nav::WorldView.non_solid_block?(flr.name)
+
+            InventoryMgr.equip_best_tool(bot, cur.name)
+            bot.look_at(place_pos.centered_3d)
+            est = begin
+              bot.estimated_break_ticks(cur.name)
+            rescue
+              40
+            end
+            begin
+              bot.start_digging
+              (est + 15).times do
+                break unless bot.connected?
+                bot.wait_tick
+                chk = bot.block_at(place_pos)
+                break if chk.nil? || Nav::WorldView.non_solid_block?(chk.name)
+              end
+            ensure
+              bot.stop_digging if bot.connected?
+            end
+            bot.wait_tick if bot.connected?
+
+            bot.inventory.pick(block_name)
+            bot.place_block_against(floor_pos, BlockFace::Top)
+            bot.wait_ticks(4) if bot.connected?
+
+            if bot.block_at(place_pos).try(&.name) == block_name
+              return place_pos
+            end
+          end
+        end
+
+        # Last resort: jump-place directly under the bot's own feet (works on any solid ground/leaves)
+        if bot.inventory.count(block_name) > 0 && bot.inventory.pick(block_name)
+          feet_now = bot.location.block
+          below = feet_now.down
+          above_head = feet_now.plus(0, 2, 0)
+          if bot.block_at(below).try { |b| !Nav::WorldView.non_solid_block?(b.name) } &&
+             bot.block_at(above_head).try { |b| Nav::WorldView.non_solid_block?(b.name) }
+            bot.stop_digging
+            bot.start_jump
+            bot.wait_ticks(4) if bot.connected?
+            bot.inventory.pick(block_name)
+            bot.place_block_against(below, BlockFace::Top)
+            bot.wait_ticks(3) if bot.connected?
+            bot.stop_jump
+            bot.wait_ticks(3) if bot.connected?
+            if bot.block_at(feet_now).try(&.name) == block_name
+              return feet_now
+            end
+          end
+        end
+
+        nil
+      end
+
+      def self.navigate_near(bot, target : Rosegold::Vec3i, trace : Telemetry::Trace?) : Bool
+        dy = (target.y - bot.location.y.floor).abs
+        return true if (target.centered_3d - bot.eyes).length <= 3.8 && dy <= 2
+
+        goal = Nav::BlockPos.new(target.x, target.y, target.z)
+        opts = Nav::PathOptions.new(allow_dig: true, allow_bridge: false, allow_pillar: true, goal_tolerance: 2)
+        Nav::Executor.navigate_to(bot, goal, trace, opts)
+        return true if (target.centered_3d - bot.eyes).length <= 4.0
+
+        begin
+          bot.move_to(target.centered_floor.with_y(bot.location.y), stuck_timeout_ticks: 25)
+        rescue Rosegold::Physics::MovementStuck
+          # Best effort
+        end
+        (target.centered_3d - bot.eyes).length <= 4.3
+      end
+    end
+
+    module Smelt
+      FUEL_PRIORITY = ["coal", "charcoal"] + InventoryMgr::WOOD_PLANKS + InventoryMgr::WOOD_LOGS + ["stick"]
+
+      def self.pick_fuel(inv : Hash(String, Int32), requested : String = "auto") : String?
+        clean = requested.lchop("minecraft:").strip
+        if !clean.empty? && clean != "auto"
+          return clean if inv.fetch(clean, 0) > 0
+        end
+        FUEL_PRIORITY.find { |f| inv.fetch(f, 0) > 0 }
+      end
+
+      def self.fuel_needed_for(fuel : String, count : Int32) : Int32
+        case fuel
+        when "coal", "charcoal"
+          Math.max(1, (count + 7) // 8)
+        when "stick"
+          count * 2
+        else
+          # Planks and logs smelt 1.5 items each
+          Math.max(1, (count * 2 + 2) // 3)
+        end
+      end
+
+      def self.run(
+        bot,
+        input_item : String,
+        count : Int32 = 1,
+        fuel : String = "auto",
+        trace : Telemetry::Trace? = nil,
+      ) : ToolExecution
+        Safety.check_and_react(bot, trace)
+        clean_input = input_item.lchop("minecraft:")
+
+        inv = InventoryMgr.snapshot_inventory(bot)
+        have_input = inv.fetch(clean_input, 0)
+        if have_input <= 0
+          return ToolExecution.new(false, "Cannot smelt: no #{clean_input} in inventory")
+        end
+
+        resolved_fuel = pick_fuel(inv, fuel)
+        unless resolved_fuel
+          return ToolExecution.new(false, "Cannot smelt #{clean_input}: no fuel in inventory")
+        end
+
+        furnace_pos, placed_furnace = Craft.find_or_place_station(bot, "furnace", trace)
+        unless furnace_pos
+          return ToolExecution.new(false, "Cannot smelt #{clean_input}: no furnace nearby or in inventory")
+        end
+
+        Craft.navigate_near(bot, furnace_pos, trace)
+
+        smelt_qty = Math.min(count, have_input)
+        fuel_qty = Math.min(fuel_needed_for(resolved_fuel, smelt_qty), inv.fetch(resolved_fuel, 0))
+        smelted_count = 0
+        smelted_item = ""
+
+        begin
+          bot.stop_digging
+          bot.look_at(furnace_pos.centered_3d)
+          bot.wait_tick if bot.connected?
+
+          bot.open_container_handle(5.seconds) do |handle|
+            furnace = handle.as_furnace
+            raise "Opened container is not a furnace" unless furnace
+
+            # Load ingredient into slot 0
+            if src = handle.find_in_inventory(clean_input)
+              handle.pickup(src.slot_number, smelt_qty)
+              handle.put_down(0, smelt_qty)
+              handle.put_down(src.slot_number) unless handle.menu.cursor.empty?
+              bot.wait_ticks(2) if bot.connected?
+            end
+
+            # Load fuel into slot 1
+            if fsrc = handle.find_in_inventory(resolved_fuel)
+              handle.pickup(fsrc.slot_number, fuel_qty)
+              handle.put_down(1, fuel_qty)
+              handle.put_down(fsrc.slot_number) unless handle.menu.cursor.empty?
+              bot.wait_ticks(2) if bot.connected?
+            end
+
+            # Wait for smelting progress up to bounded timeout (~10s = 200 ticks per item)
+            max_wait_ticks = Math.min(smelt_qty * 220 + 60, 1800)
+            waited = 0
+            while bot.connected? && !bot.dead? && waited < max_wait_ticks
+              bot.wait_ticks(10)
+              waited += 10
+              res = furnace.result
+              if !res.empty? && res.count.to_i32 >= smelt_qty
+                break
+              end
+              if furnace.ingredient.empty? && !res.empty?
+                break
+              end
+              if furnace.ingredient.empty? && furnace.fuel.empty? && waited >= 40
+                break
+              end
+            end
+
+            res = furnace.result
+            unless res.empty?
+              smelted_item = res.name
+              smelted_count = res.count.to_i32
+              handle.quick_move(2)
+              bot.wait_ticks(2) if bot.connected?
+            end
+          end
+        rescue ex
+          return ToolExecution.new(
+            false,
+            "Smelting #{clean_input} failed: #{ex.message}",
+            {
+              "input"          => JSON::Any.new(clean_input),
+              "fuel"           => JSON::Any.new(resolved_fuel),
+              "placed_furnace" => JSON::Any.new(placed_furnace),
+            },
+          )
+        end
+
+        ok = smelted_count > 0
+        details = {
+          "input"          => JSON::Any.new(clean_input),
+          "fuel"           => JSON::Any.new(resolved_fuel),
+          "smelted_item"   => JSON::Any.new(smelted_item),
+          "smelted_count"  => JSON::Any.new(smelted_count.to_i64),
+          "placed_furnace" => JSON::Any.new(placed_furnace),
+        }
+        summary = ok ? "Smelted #{smelted_count}x #{smelted_item} from #{clean_input} using #{resolved_fuel}" : "Smelted 0 items from #{clean_input}"
+        ToolExecution.new(ok, summary, details)
+      end
+    end
+  end
+end

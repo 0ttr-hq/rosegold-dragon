@@ -22,7 +22,29 @@ module RosegoldDragon
     end
 
     class Planner
-      ALLOWED_TOOLS = Set{"move_to", "gather_blocks", "wait_or_unstuck", "done"}
+      ALLOWED_TOOLS = Set{
+        "move_to",
+        "gather_blocks",
+        "craft_item",
+        "smelt_item",
+        "hunt_mobs",
+        "eat_food",
+        "build_shelter",
+        "explore",
+        "wait_or_unstuck",
+        "done",
+      }
+
+      OPTIONAL_ARGS_TOOLS = Set{
+        "done",
+        "wait_or_unstuck",
+        "eat_food",
+        "build_shelter",
+        "explore",
+        "hunt_mobs",
+      }
+
+      VALID_DIRECTIONS = Set{"north", "south", "east", "west", "random"}
 
       SYSTEM_PROMPT = <<-PROMPT
       You are the planning layer of a Minecraft survival agent powered by Rosegold.
@@ -35,19 +57,37 @@ module RosegoldDragon
       Allowed tools:
       1. move_to
          args: {"x": <number>, "y": <number>, "z": <number>}
-         Moves toward the given world coordinates. Pick a reachable position near the player or near a target resource.
+         Pathfinds via 3D A* (avoiding hazards) to the given world coordinates.
       2. gather_blocks
          args: {"name": "<block_name>", "count": <int 1..64>, "max_radius": <optional int 1..64, default 48>}
-         Finds, walks to, mines, and collects drops for the named block (for example "oak_log").
-      3. wait_or_unstuck
+         Navigates to, mines with best tool, and collects drops. Supports "log"/"any_log" and "cobblestone" (mines stone or staircases down if none on surface).
+      3. craft_item
+         args: {"item": "<item_name>", "count": <optional int 1..64, default 1>}
+         Crafts an item (auto-crafting intermediate planks/sticks and placing/using a crafting_table when needed). Supports "planks", "crafting_table", "wooden_pickaxe", "stone_pickaxe", "stone_sword", "furnace", etc.
+      4. smelt_item
+         args: {"input": "<item_name>", "count": <optional int 1..64, default 1>, "fuel": <optional string, default "auto">}
+         Places or opens a nearby furnace, loads input and fuel, waits for smelting, and withdraws output.
+      5. hunt_mobs
+         args: {"mob_type": <optional string, default "food">, "count": <optional int 1..16, default 2>, "max_time_s": <optional int 5..120, default 30>}
+         Equips best weapon, hunts matching mobs ("food"/"passive"/"any" or specific mob type), and collects dropped loot.
+      6. eat_food
+         args: {}
+         Eats the best available food in inventory to restore hunger and health.
+      7. build_shelter
+         args: {}
+         Builds an enclosed mob-proof shelter around the current position (walls + roof, or digs down and caps overhead).
+      8. explore
+         args: {"distance": <optional int 4..64, default 24>, "direction": <optional "north"|"south"|"east"|"west"|"random", default "random">}
+         Explores outward to find trees, stone, or passive food mobs.
+      9. wait_or_unstuck
          args: {"ticks": <optional int 1..200, default 20>}
          Waits briefly or nudges sideways with a jump to clear a stuck position.
-      4. done
+      10. done
          args: {}
          Ends the run once the milestone goal is satisfied.
 
       Rules:
-      - Always inspect the snapshot coordinates, inventory, nearby_blocks, and recent_outcomes before deciding.
+      - Always inspect the snapshot coordinates, health, food, time_of_day, in_shelter, inventory, nearby_blocks, nearby_entities, and recent_outcomes before deciding.
       - Never invent tools or arguments outside the list above.
       - Return strictly valid JSON.
       PROMPT
@@ -157,7 +197,7 @@ module RosegoldDragon
 
       private def self.extract_args_hash(args_any : JSON::Any?, tool : String) : Hash(String, JSON::Any)
         if args_any.nil?
-          if tool == "done" || tool == "wait_or_unstuck"
+          if OPTIONAL_ARGS_TOOLS.includes?(tool)
             return {} of String => JSON::Any
           end
           raise ParseError.new("Missing required 'args' object for tool '#{tool}'")
@@ -208,11 +248,8 @@ module RosegoldDragon
             normalized[axis] = JSON::Any.new(val)
           end
         when "gather_blocks"
-          name_any = args["name"]?
-          raise ParseError.new("Tool 'gather_blocks' missing required string arg 'name'") unless name_any
-          name = name_any.as_s?
-          raise ParseError.new("Tool 'gather_blocks' arg 'name' must be a non-empty string") unless name && !name.strip.empty?
-          normalized["name"] = JSON::Any.new(name.strip)
+          name = extract_non_empty_string(args["name"]?, "name", "gather_blocks")
+          normalized["name"] = JSON::Any.new(name)
 
           count = extract_int_in_range(args["count"]?, "count", "gather_blocks", 1_i64..64_i64)
           normalized["count"] = JSON::Any.new(count)
@@ -223,6 +260,72 @@ module RosegoldDragon
           else
             normalized["max_radius"] = JSON::Any.new(48_i64)
           end
+        when "craft_item"
+          item = extract_non_empty_string(args["item"]?, "item", "craft_item")
+          normalized["item"] = JSON::Any.new(item)
+
+          if count_any = args["count"]?
+            count = extract_int_in_range(count_any, "count", "craft_item", 1_i64..64_i64)
+            normalized["count"] = JSON::Any.new(count)
+          else
+            normalized["count"] = JSON::Any.new(1_i64)
+          end
+        when "smelt_item"
+          input = extract_non_empty_string(args["input"]?, "input", "smelt_item")
+          normalized["input"] = JSON::Any.new(input)
+
+          if count_any = args["count"]?
+            count = extract_int_in_range(count_any, "count", "smelt_item", 1_i64..64_i64)
+            normalized["count"] = JSON::Any.new(count)
+          else
+            normalized["count"] = JSON::Any.new(1_i64)
+          end
+
+          if fuel_any = args["fuel"]?
+            fuel = fuel_any.as_s?
+            raise ParseError.new("Tool 'smelt_item' arg 'fuel' must be a string") unless fuel
+            normalized["fuel"] = JSON::Any.new(fuel.strip.empty? ? "auto" : fuel.strip)
+          else
+            normalized["fuel"] = JSON::Any.new("auto")
+          end
+        when "hunt_mobs"
+          if mob_any = args["mob_type"]?
+            mob_type = extract_non_empty_string(mob_any, "mob_type", "hunt_mobs")
+            normalized["mob_type"] = JSON::Any.new(mob_type)
+          else
+            normalized["mob_type"] = JSON::Any.new("food")
+          end
+
+          if count_any = args["count"]?
+            count = extract_int_in_range(count_any, "count", "hunt_mobs", 1_i64..16_i64)
+            normalized["count"] = JSON::Any.new(count)
+          else
+            normalized["count"] = JSON::Any.new(2_i64)
+          end
+
+          if time_any = args["max_time_s"]?
+            max_time_s = extract_int_in_range(time_any, "max_time_s", "hunt_mobs", 5_i64..120_i64)
+            normalized["max_time_s"] = JSON::Any.new(max_time_s)
+          else
+            normalized["max_time_s"] = JSON::Any.new(30_i64)
+          end
+        when "explore"
+          if dist_any = args["distance"]?
+            dist = extract_int_in_range(dist_any, "distance", "explore", 4_i64..64_i64)
+            normalized["distance"] = JSON::Any.new(dist)
+          else
+            normalized["distance"] = JSON::Any.new(24_i64)
+          end
+
+          if dir_any = args["direction"]?
+            dir = extract_non_empty_string(dir_any, "direction", "explore").downcase
+            unless VALID_DIRECTIONS.includes?(dir)
+              raise ParseError.new("Tool 'explore' arg 'direction' must be one of #{VALID_DIRECTIONS.to_a.sort.join(", ")}")
+            end
+            normalized["direction"] = JSON::Any.new(dir)
+          else
+            normalized["direction"] = JSON::Any.new("random")
+          end
         when "wait_or_unstuck"
           if ticks_any = args["ticks"]?
             ticks = extract_int_in_range(ticks_any, "ticks", "wait_or_unstuck", 1_i64..200_i64)
@@ -230,11 +333,18 @@ module RosegoldDragon
           else
             normalized["ticks"] = JSON::Any.new(20_i64)
           end
-        when "done"
+        when "eat_food", "build_shelter", "done"
           # No required arguments
         end
 
         ToolCall.new(tool: tool, args: normalized, reason: reason)
+      end
+
+      private def self.extract_non_empty_string(val : JSON::Any?, field : String, tool : String) : String
+        raise ParseError.new("Tool '#{tool}' missing required string arg '#{field}'") unless val
+        str = val.as_s?
+        raise ParseError.new("Tool '#{tool}' arg '#{field}' must be a non-empty string") unless str && !str.strip.empty?
+        str.strip
       end
 
       private def self.extract_finite_number(val : JSON::Any?, field : String, tool : String) : Float64

@@ -2,7 +2,18 @@ require "rosegold/26.1"
 require "json"
 require "option_parser"
 require "uuid"
+require "./tool_execution"
 require "./telemetry/trace"
+require "./nav/world_view"
+require "./nav/hazards"
+require "./nav/astar"
+require "./skills/inventory_mgr"
+require "./skills/safety"
+require "./nav/executor"
+require "./skills/gather"
+require "./skills/craft_smelt"
+require "./skills/combat"
+require "./skills/build"
 require "./brain/snapshot"
 require "./brain/client"
 require "./brain/planner"
@@ -31,36 +42,27 @@ module RosegoldDragon
     end
   end
 
-  struct ToolExecution
-    getter ok : Bool
-    getter summary : String
-    getter details : Hash(String, JSON::Any)
-    getter done_requested : Bool
-
-    def initialize(
-      @ok : Bool,
-      @summary : String,
-      @details : Hash(String, JSON::Any) = {} of String => JSON::Any,
-      @done_requested : Bool = false,
-    )
-    end
-  end
-
   class Runner
-    M0_GOAL             = "Move to a nearby position with move_to, then gather at least 4 oak_log blocks with gather_blocks, and call done once both succeed."
-    LEAF_BLOCK_SUFFIXES = ["_leaves"]
+    @m1_completed_time_of_day : Int64? = nil
 
     def initialize(@config : Config)
       @trace = Telemetry::Trace.new(@config.trace_dir)
       @tick_counter = 0_i64
       @move_to_succeeded = false
       @oak_log_gathered_ok = false
+      @placed_crafting_table = false
+      @placed_furnace = false
+      @in_shelter = false
+      @explore_idx = 0
+      @last_hunt_failed = false
     end
 
     def run : Int32
       host, port = @config.host_and_port
+      milestone_norm = @config.milestone.strip.upcase
+
       @trace.log("run_start", {
-        milestone: @config.milestone,
+        milestone: milestone_norm,
         server:    "#{host}:#{port}",
         username:  @config.username,
         uuid:      @config.uuid,
@@ -113,7 +115,16 @@ module RosegoldDragon
           break unless bot.connected?
           turns_completed = turn
 
-          goal = current_goal(bot)
+          # Poll reactive safety reflex before every planner turn
+          interrupt = Skills::Safety.check_and_react(bot, @trace)
+          if interrupt != Skills::Safety::InterruptKind::None
+            recent_outcomes << Brain::ActionOutcome.new(turn, "safety_interrupt", true, "Triggered #{interrupt}")
+            last_action = "safety_interrupt: #{interrupt}"
+          end
+
+          refresh_world_flags(bot)
+
+          goal = current_goal(bot, milestone_norm)
           raw_snapshot = Brain::SnapshotBuilder.from_bot(
             bot,
             tick: @tick_counter,
@@ -121,6 +132,7 @@ module RosegoldDragon
             last_action: last_action,
             recent_outcomes: recent_outcomes,
             stuck: stuck,
+            in_shelter: @in_shelter,
           )
           snapshot = raw_snapshot.bounded(2000)
 
@@ -156,6 +168,8 @@ module RosegoldDragon
           })
 
           exec = execute_tool(bot, tool_call)
+          refresh_world_flags(bot)
+
           last_action = "#{tool_call.tool}: #{exec.summary}"
           stuck = !exec.ok
           recent_outcomes << Brain::ActionOutcome.new(turn, tool_call.tool, exec.ok, exec.summary)
@@ -174,21 +188,36 @@ module RosegoldDragon
             break
           end
 
-          if m0_complete?(bot)
-            end_reason = "m0_complete"
-            break
+          if milestone_norm == "M1"
+            if m1_complete?(bot)
+              @m1_completed_time_of_day ||= bot.world.time_of_day
+              end_reason = "m1_complete"
+              break
+            end
+          else
+            if m0_complete?(bot)
+              end_reason = "m0_complete"
+              break
+            end
           end
         end
+
+        refresh_world_flags(bot)
+        m1_stat = m1_status_hash(bot)
+        completed = milestone_norm == "M1" ? m1_complete?(bot) : m0_complete?(bot)
 
         @trace.log("run_end", {
           reason:            end_reason,
           turns:             turns_completed,
+          milestone:         milestone_norm,
           m0_complete:       m0_complete?(bot),
+          m1_complete:       m1_complete?(bot),
           move_to_succeeded: @move_to_succeeded,
           oak_log_count:     bot.inventory.count("oak_log"),
+          m1_status:         m1_stat,
         })
 
-        m0_complete?(bot) ? 0 : 1
+        completed ? 0 : 1
       rescue ex
         @trace.log("error", {
           turn:    0,
@@ -204,7 +233,30 @@ module RosegoldDragon
       end
     end
 
-    private def current_goal(bot : Rosegold::Bot) : String
+    private def refresh_world_flags(bot : Rosegold::Bot) : Nil
+      return unless bot.connected?
+
+      feet_vec = bot.location.block
+      feet = Nav::BlockPos.new(feet_vec.x, feet_vec.y, feet_vec.z)
+      @in_shelter = Skills::Build.enclosed_shelter?(Nav::RosegoldWorldView.new(bot), feet)
+
+      if bot.inventory.count("crafting_table") > 0 || !bot.find_block("crafting_table", radius: 24).nil?
+        @placed_crafting_table = true
+      end
+      if bot.inventory.count("furnace") > 0 || !bot.find_block("furnace", radius: 24).nil?
+        @placed_furnace = true
+      end
+    end
+
+    private def current_goal(bot : Rosegold::Bot, milestone : String) : String
+      if milestone == "M1"
+        current_m1_goal(bot)
+      else
+        current_m0_goal(bot)
+      end
+    end
+
+    private def current_m0_goal(bot : Rosegold::Bot) : String
       oak_count = bot.inventory.count("oak_log")
       if @move_to_succeeded && oak_count >= 4
         "Milestone M0 requirements are complete (move_to succeeded and oak_log=#{oak_count}). Call done."
@@ -215,8 +267,110 @@ module RosegoldDragon
       end
     end
 
+    private def current_m1_goal(bot : Rosegold::Bot) : String
+      inv = Skills::InventoryMgr.snapshot_inventory(bot)
+      has_stone_pick = inv.fetch("stone_pickaxe", 0) > 0
+      has_stone_sword = inv.fetch("stone_sword", 0) > 0
+      has_table = @placed_crafting_table || inv.fetch("crafting_table", 0) > 0
+      has_furnace = @placed_furnace || inv.fetch("furnace", 0) > 0
+      food_count = Skills::InventoryMgr.total_food_count(inv)
+      tod = bot.world.time_of_day
+
+      missing = [] of String
+      missing << "crafting_table" unless has_table
+      missing << "stone_pickaxe" unless has_stone_pick
+      missing << "stone_sword" unless has_stone_sword
+      missing << "furnace" unless has_furnace
+      missing << ">=8 food (have #{food_count})" if food_count < 8
+      missing << "enclosed shelter" unless @in_shelter
+
+      if missing.empty? && !bot.dead?
+        return "All M1 survival goals complete (time_of_day=#{tod}). Call done."
+      end
+
+        if bot.connected?
+          nearby_passive = bot.nearest_entity(max_distance: 64.0) { |e| Skills::Combat.matches_mob_type?(e.type, "food") }
+          nearby_berries = bot.find_block("sweet_berry_bush", radius: 32)
+        else
+          nearby_passive = nil
+          nearby_berries = nil
+        end
+
+        next_step = if !has_table && Skills::InventoryMgr.total_logs(inv) == 0 && Skills::InventoryMgr.total_planks(inv) < 4
+                      "gather_blocks name=\"log\" count=6"
+                    elsif !has_table
+                      "craft_item item=\"crafting_table\""
+                    elsif !has_stone_pick && inv.fetch("wooden_pickaxe", 0) == 0 && inv.fetch("cobblestone", 0) < 3
+                      if Skills::InventoryMgr.total_logs(inv) == 0 && Skills::InventoryMgr.total_planks(inv) < 3
+                        "gather_blocks name=\"log\" count=4"
+                      else
+                        "craft_item item=\"wooden_pickaxe\""
+                      end
+                    elsif (!has_stone_pick || !has_stone_sword || !has_furnace) &&
+                          inv.fetch("cobblestone", 0) < (has_stone_pick ? 0 : 3) + (has_stone_sword ? 0 : 2) + (has_furnace ? 0 : 8)
+                      needed_cobble = (has_stone_pick ? 0 : 3) + (has_stone_sword ? 0 : 2) + (has_furnace ? 0 : 8)
+                      "gather_blocks name=\"cobblestone\" count=#{needed_cobble - inv.fetch("cobblestone", 0)}"
+                    elsif !has_stone_pick
+                      "craft_item item=\"stone_pickaxe\""
+                    elsif !has_stone_sword
+                      "craft_item item=\"stone_sword\""
+                    elsif !has_furnace
+                      "craft_item item=\"furnace\""
+                    elsif food_count < 8
+                      if nearby_berries
+                        "gather_blocks name=\"sweet_berry_bush\" count=#{Math.max(2, 8 - food_count)} (sweet berry bush nearby)"
+                      elsif nearby_passive && !@last_hunt_failed
+                        "hunt_mobs mob_type=\"food\" count=4 (passive food mob detected nearby)"
+                      else
+                        "explore distance=32 (search new area for passive food animals)"
+                      end
+                    else
+                      "build_shelter"
+                    end
+
+      "M1 Survival (time_of_day=#{tod}, missing: #{missing.join(", ")}). Recommended next step: #{next_step}."
+    end
+
     private def m0_complete?(bot : Rosegold::Bot) : Bool
       @move_to_succeeded && @oak_log_gathered_ok && bot.inventory.count("oak_log") >= 4
+    end
+
+    private def m1_status_hash(bot : Rosegold::Bot)
+      inv = Skills::InventoryMgr.snapshot_inventory(bot)
+      has_stone_pickaxe = inv.fetch("stone_pickaxe", 0) > 0
+      has_stone_sword = inv.fetch("stone_sword", 0) > 0
+      has_furnace = @placed_furnace || inv.fetch("furnace", 0) > 0
+      has_crafting_table = @placed_crafting_table || inv.fetch("crafting_table", 0) > 0
+      food_count = Skills::InventoryMgr.total_food_count(inv)
+
+      {
+        alive:                 !bot.dead?,
+        has_stone_pickaxe:     has_stone_pickaxe,
+        has_stone_sword:       has_stone_sword,
+        has_furnace:           has_furnace,
+        has_crafting_table:    has_crafting_table,
+        food_count:            food_count,
+        in_shelter:            @in_shelter,
+        time_of_day:           bot.world.time_of_day,
+        completed_time_of_day: @m1_completed_time_of_day,
+      }
+    end
+
+    private def m1_complete?(bot : Rosegold::Bot) : Bool
+      return false if bot.dead?
+      inv = Skills::InventoryMgr.snapshot_inventory(bot)
+      has_stone_pickaxe = inv.fetch("stone_pickaxe", 0) > 0
+      has_stone_sword = inv.fetch("stone_sword", 0) > 0
+      has_furnace = @placed_furnace || inv.fetch("furnace", 0) > 0
+      has_crafting_table = @placed_crafting_table || inv.fetch("crafting_table", 0) > 0
+      food_count = Skills::InventoryMgr.total_food_count(inv)
+
+      has_stone_pickaxe &&
+        has_stone_sword &&
+        has_furnace &&
+        has_crafting_table &&
+        food_count >= 8 &&
+        @in_shelter
     end
 
     private def execute_tool(bot : Rosegold::Bot, call : Brain::ToolCall) : ToolExecution
@@ -230,7 +384,47 @@ module RosegoldDragon
         name = call.args["name"].as_s
         count = call.args["count"].as_i
         max_radius = call.args["max_radius"]?.try(&.as_i) || 48
-        execute_gather_blocks(bot, name, count, max_radius)
+        exec = Skills::Gather.run(bot, name, count, max_radius, @trace)
+        if name.lchop("minecraft:") == "oak_log" && exec.ok
+          collected = exec.details["collected"]?.try(&.as_i) || 0
+          @oak_log_gathered_ok = true if collected >= 4
+        end
+        exec
+      when "craft_item"
+        item = call.args["item"].as_s
+        count = call.args["count"]?.try(&.as_i) || 1
+        exec = Skills::Craft.run(bot, item, count, @trace)
+        if exec.ok
+          crafted_name = exec.details["item"]?.try(&.as_s) || item
+          @placed_crafting_table = true if crafted_name == "crafting_table" || exec.details["placed_table"]?.try(&.as_bool?) == true
+          @placed_furnace = true if crafted_name == "furnace"
+        end
+        exec
+      when "smelt_item"
+        input = call.args["input"].as_s
+        count = call.args["count"]?.try(&.as_i) || 1
+        fuel = call.args["fuel"]?.try(&.as_s) || "auto"
+        exec = Skills::Smelt.run(bot, input, count, fuel, @trace)
+        @placed_furnace = true if exec.ok || exec.details["placed_furnace"]?.try(&.as_bool?) == true
+        exec
+      when "hunt_mobs"
+        mob_type = call.args["mob_type"]?.try(&.as_s) || "food"
+        count = call.args["count"]?.try(&.as_i) || 2
+        max_time_s = call.args["max_time_s"]?.try(&.as_i) || 30
+        exec = Skills::Combat.hunt_mobs(bot, mob_type, count, max_time_s, @trace)
+        @last_hunt_failed = !exec.ok
+        exec
+      when "eat_food"
+        Skills::Combat.eat_food(bot, @trace)
+      when "build_shelter"
+        exec = Skills::Build.build_shelter(bot, @trace)
+        @in_shelter = true if exec.ok
+        exec
+      when "explore"
+        distance = call.args["distance"]?.try(&.as_i) || 24
+        direction = call.args["direction"]?.try(&.as_s) || "random"
+        @last_hunt_failed = false
+        execute_explore(bot, distance, direction)
       when "wait_or_unstuck"
         ticks = call.args["ticks"]?.try(&.as_i) || 20
         execute_wait_or_unstuck(bot, ticks)
@@ -239,6 +433,7 @@ module RosegoldDragon
         details = {
           "oak_log_count"     => JSON::Any.new(oak_count.to_i64),
           "move_to_succeeded" => JSON::Any.new(@move_to_succeeded),
+          "in_shelter"        => JSON::Any.new(@in_shelter),
         }
         ToolExecution.new(true, "Agent signaled done (oak_log=#{oak_count})", details, done_requested: true)
       else
@@ -249,22 +444,36 @@ module RosegoldDragon
     private def execute_move_to(bot : Rosegold::Bot, x : Float64, y : Float64, z : Float64) : ToolExecution
       start_pos = bot.location
       target = Rosegold::Vec3d.new(x, y, z)
+      goal_block = Nav::BlockPos.new(x.floor.to_i32, y.floor.to_i32, z.floor.to_i32)
+
+      used_astar = false
       recovered = false
       ok = false
 
-      begin
-        bot.move_to(target, stuck_timeout_ticks: 40)
-        ok = true
-      rescue Rosegold::Physics::MovementStuck
-        nudge_unstuck(bot)
-        recovered = true
+      world = Nav::RosegoldWorldView.new(bot)
+      start_block = Nav::BlockPos.new(start_pos.block.x, start_pos.block.y, start_pos.block.z)
+      options = Nav::PathOptions.new(allow_dig: true, allow_bridge: true, allow_pillar: true, goal_tolerance: 1)
+
+      if path = Nav::AStar.find_path(world, start_block, goal_block, options)
+        used_astar = true
+        ok = Nav::Executor.follow(bot, path, @trace, goal_block, options)
+      end
+
+      unless ok
         begin
           bot.move_to(target, stuck_timeout_ticks: 40)
           ok = true
         rescue Rosegold::Physics::MovementStuck
-          end_check = bot.location
-          horiz_dist = Math.hypot(end_check.x - x, end_check.z - z)
-          ok = horiz_dist <= 2.5
+          nudge_unstuck(bot)
+          recovered = true
+          begin
+            bot.move_to(target, stuck_timeout_ticks: 40)
+            ok = true
+          rescue Rosegold::Physics::MovementStuck
+            end_check = bot.location
+            horiz_dist = Math.hypot(end_check.x - x, end_check.z - z)
+            ok = horiz_dist <= 2.5
+          end
         end
       end
 
@@ -277,74 +486,53 @@ module RosegoldDragon
         "end_pos"        => vec3_json(end_pos),
         "target"         => vec3_json(target),
         "distance_moved" => JSON::Any.new(moved),
+        "used_astar"     => JSON::Any.new(used_astar),
         "recovered"      => JSON::Any.new(recovered),
       }
       summary = ok ? "Moved #{moved}m to (#{end_pos.x.round(2)}, #{end_pos.y.round(2)}, #{end_pos.z.round(2)})" : "Stuck moving to (#{x.round(2)}, #{y.round(2)}, #{z.round(2)})"
       ToolExecution.new(ok, summary, details)
     end
 
-    private def execute_gather_blocks(
-      bot : Rosegold::Bot,
-      name : String,
-      count : Int32,
-      max_radius : Int32,
-    ) : ToolExecution
-      block_name = name.lchop("minecraft:")
-      inv_before = bot.inventory.count(block_name)
-      target_total = inv_before + count
-      broken_count = 0
-      attempts = 0
-      max_attempts = Math.max(count * 4, 12)
+    private def execute_explore(bot : Rosegold::Bot, distance : Int32, direction : String) : ToolExecution
+      start_pos = bot.location
+      dirs = [{1, 0}, {0, 1}, {-1, 0}, {0, -1}]
+      dx, dz = case direction
+               when "north" then {0, -1}
+               when "south" then {0, 1}
+               when "east"  then {1, 0}
+               when "west"  then {-1, 0}
+               else
+                 d = dirs[@explore_idx % dirs.size]
+                 @explore_idx += 1
+                 d
+               end
 
-      while bot.connected? && bot.inventory.count(block_name) < target_total && attempts < max_attempts
-        attempts += 1
-        candidates = bot.find_blocks(block_name, radius: max_radius, limit: 24)
-        break if candidates.empty?
+      tx = start_pos.block.x + dx * distance
+      tz = start_pos.block.z + dz * distance
+      ty = find_surface_y(bot, tx, start_pos.block.y, tz)
 
-        loc = bot.location
-        candidates.sort_by! do |snap|
-          dy = (snap.position.y - loc.y.floor).abs
-          horiz = Math.hypot((snap.position.x + 0.5) - loc.x, (snap.position.z + 0.5) - loc.z)
-          reachable_tier = dy <= 3 ? 0 : 1
-          {reachable_tier, horiz + dy * 2.0, snap.position.y}
-        end
+      exec = execute_move_to(bot, tx + 0.5, ty.to_f64, tz + 0.5)
+      end_pos = bot.location
+      moved = (end_pos - start_pos).length.round(2)
+      ok = exec.ok || moved >= Math.min(distance.to_f64 * 0.4, 6.0)
 
-        target = candidates.first.position
-        approached = approach_block(bot, target)
-        unless approached
-          clear_obstructing_leaves(bot)
-          approached = approach_block(bot, target)
-        end
+      details = exec.details.dup
+      details["direction"] = JSON::Any.new(direction)
+      details["requested_distance"] = JSON::Any.new(distance.to_i64)
+      ToolExecution.new(ok, "Explored #{direction} (#{moved}m moved to #{end_pos.x.round(1)}, #{end_pos.y.round(1)}, #{end_pos.z.round(1)})", details)
+    end
 
-        next unless approached
+    private def find_surface_y(bot : Rosegold::Bot, x : Int32, approx_y : Int32, z : Int32) : Int32
+      world = Nav::RosegoldWorldView.new(bot)
+      high = Math.min(world.max_y - 2, approx_y + 16)
+      low = Math.max(world.min_y + 1, approx_y - 16)
 
-        if mine_block_confirmed(bot, target, block_name)
-          broken_count += 1
-          collect_drop(bot, target, block_name, target_total)
-        else
-          clear_obstructing_leaves(bot)
+      high.downto(low) do |y|
+        if world.solid?(x, y - 1, z) && world.passable?(x, y, z) && world.passable?(x, y + 1, z)
+          return y unless Nav::Hazards.hazard?(world.block_name(x, y - 1, z))
         end
       end
-
-      inv_after = bot.inventory.count(block_name)
-      collected = inv_after - inv_before
-      ok = collected >= count
-
-      if block_name == "oak_log" && ok && collected >= 4
-        @oak_log_gathered_ok = true
-      end
-
-      details = {
-        "block_name"       => JSON::Any.new(block_name),
-        "requested"        => JSON::Any.new(count.to_i64),
-        "collected"        => JSON::Any.new(collected.to_i64),
-        "broken_count"     => JSON::Any.new(broken_count.to_i64),
-        "inventory_before" => JSON::Any.new(inv_before.to_i64),
-        "inventory_after"  => JSON::Any.new(inv_after.to_i64),
-        "attempts"         => JSON::Any.new(attempts.to_i64),
-      }
-      summary = "Gathered #{collected}/#{count} #{block_name} (broken=#{broken_count}, total=#{inv_after})"
-      ToolExecution.new(ok, summary, details)
+      approx_y
     end
 
     private def execute_wait_or_unstuck(bot : Rosegold::Bot, ticks : Int32) : ToolExecution
@@ -358,118 +546,18 @@ module RosegoldDragon
       ToolExecution.new(true, "Nudged and waited #{ticks} ticks at (#{pos.x.round(2)}, #{pos.y.round(2)}, #{pos.z.round(2)})", details)
     end
 
-    private def approach_block(bot : Rosegold::Bot, target : Rosegold::Vec3i) : Bool
-      center = target.centered_3d
-
-      3.times do
-        loc = bot.location
-        eye_dist = (center - bot.eyes).length
-        return true if eye_dist <= 4.0
-
-        dx = loc.x - (target.x + 0.5)
-        dz = loc.z - (target.z + 0.5)
-        horiz = Math.hypot(dx, dz)
-
-        goal = if horiz > 2.2
-                 scale = 2.0 / horiz
-                 Rosegold::Vec3d.new(target.x + 0.5 + dx * scale, loc.y, target.z + 0.5 + dz * scale)
-               else
-                 target.centered_floor.with_y(loc.y)
-               end
-
-        begin
-          bot.move_to(goal, stuck_timeout_ticks: 30)
-        rescue Rosegold::Physics::MovementStuck
-          clear_obstructing_leaves(bot)
-          nudge_unstuck(bot)
-        end
-
-        return true if (center - bot.eyes).length <= 4.2
-      end
-
-      (center - bot.eyes).length <= 4.5
-    end
-
-    private def mine_block_confirmed(bot : Rosegold::Bot, target : Rosegold::Vec3i, expected_name : String) : Bool
-      current = bot.block_at(target)
-      return true if current.nil? || current.name == "air" || current.name != expected_name
-
-      bot.look_at(target.centered_3d)
-      est_ticks = begin
-        bot.estimated_break_ticks(expected_name)
-      rescue
-        80
-      end
-      max_ticks = est_ticks + 25
-      broken = false
-
-      begin
-        bot.start_digging
-        max_ticks.times do
-          break unless bot.connected?
-          bot.wait_tick
-          check = bot.block_at(target)
-          if check.nil? || check.name == "air" || check.name != expected_name
-            broken = true
-            break
-          end
-        end
-      ensure
-        bot.stop_digging if bot.connected?
-      end
-
-      bot.wait_tick if bot.connected?
-      broken
-    end
-
-    private def collect_drop(bot : Rosegold::Bot, target : Rosegold::Vec3i, block_name : String, target_total : Int32) : Nil
-      begin
-        bot.move_to(target.centered_floor.with_y(bot.location.y), stuck_timeout_ticks: 20)
-      rescue Rosegold::Physics::MovementStuck
-        # Continue to item scan
-      end
-
-      15.times do
-        break unless bot.connected?
-        break if bot.inventory.count(block_name) >= target_total
-
-        if item_ent = bot.nearest_entity(max_distance: 5.0) { |e| e.type == "item" }
-          begin
-            bot.move_to(item_ent.position.with_y(bot.location.y), stuck_timeout_ticks: 15)
-          rescue Rosegold::Physics::MovementStuck
-            bot.wait_tick
-          end
-        else
-          bot.wait_tick
-        end
-      end
-    end
-
-    private def clear_obstructing_leaves(bot : Rosegold::Bot) : Nil
-      feet = bot.location.block
-      offsets = [
-        {0, 1, 0}, {1, 0, 0}, {-1, 0, 0}, {0, 0, 1}, {0, 0, -1},
-        {1, 1, 0}, {-1, 1, 0}, {0, 1, 1}, {0, 1, -1},
-      ]
-      offsets.each do |dx, dy, dz|
-        pos = feet.plus(dx, dy, dz)
-        blk = bot.block_at(pos)
-        next unless blk
-        next unless LEAF_BLOCK_SUFFIXES.any? { |suffix| blk.name.ends_with?(suffix) }
-        mine_block_confirmed(bot, pos, blk.name)
-      end
-    end
-
     private def nudge_unstuck(bot : Rosegold::Bot) : Nil
       bot.start_jump
-      bot.wait_ticks(4)
+      bot.wait_ticks(4) if bot.connected?
       loc = bot.location
       yaw_rad = (bot.yaw.to_f64 + 90.0) * Math::PI / 180.0
       side = Rosegold::Vec3d.new(loc.x - Math.sin(yaw_rad) * 1.5, loc.y, loc.z + Math.cos(yaw_rad) * 1.5)
       begin
         bot.move_to(side, stuck_timeout_ticks: 15)
       rescue Rosegold::Physics::MovementStuck
-        bot.wait_ticks(4)
+        bot.wait_ticks(4) if bot.connected?
+      ensure
+        bot.stop_jump if bot.connected?
       end
     end
 
@@ -484,6 +572,7 @@ module RosegoldDragon
 end
 
 config = RosegoldDragon::Config.new
+max_turns_explicit = false
 
 OptionParser.parse do |parser|
   parser.banner = "Usage: rosegold-dragon [options]"
@@ -509,14 +598,15 @@ OptionParser.parse do |parser|
   parser.on("--api-key KEY", "Bearer API key (falls back to MAGNITUDE_API_KEY)") do |v|
     config.api_key = v
   end
-  parser.on("--milestone NAME", "Target milestone (default: M0)") do |v|
+  parser.on("--milestone NAME", "Target milestone: M0 or M1 (default: M0)") do |v|
     config.milestone = v
   end
   parser.on("--trace-dir DIR", "Directory to write trace.jsonl (default: runs/latest)") do |v|
     config.trace_dir = v
   end
-  parser.on("--max-turns N", "Maximum planner turns (default: 20)") do |v|
+  parser.on("--max-turns N", "Maximum planner turns (default: 20 for M0, 50 for M1)") do |v|
     config.max_turns = v.to_i
+    max_turns_explicit = true
   end
   parser.on("--spectate-port PORT", "Enable SpectateServer on 127.0.0.1:PORT when > 0") do |v|
     config.spectate_port = v.to_i
@@ -525,6 +615,10 @@ OptionParser.parse do |parser|
     puts parser
     exit 0
   end
+end
+
+if !max_turns_explicit && config.milestone.strip.upcase == "M1"
+  config.max_turns = 50
 end
 
 runner = RosegoldDragon::Runner.new(config)

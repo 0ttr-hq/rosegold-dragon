@@ -54,7 +54,7 @@ module RosegoldDragon
       def complete(
         messages : Array(ChatMessage),
         temperature : Float64 = 0.0,
-        max_tokens : Int32 = 256,
+        max_tokens : Int32 = 512,
       ) : CompletionResult
         endpoint = "#{@base_url.rstrip("/")}/chat/completions"
         uri = URI.parse(endpoint)
@@ -74,6 +74,11 @@ module RosegoldDragon
             json.field "temperature", temperature
             json.field "max_tokens", max_tokens
             json.field "reasoning_effort", "none"
+            json.field "response_format" do
+              json.object do
+                json.field "type", "json_object"
+              end
+            end
           end
         end
 

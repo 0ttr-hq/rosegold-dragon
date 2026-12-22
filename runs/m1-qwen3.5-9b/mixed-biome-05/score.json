@@ -1,0 +1,32 @@
+{
+  "passed": false,
+  "milestone": "M1",
+  "checks": {
+    "connected": true,
+    "valid_snapshot": true,
+    "has_stone_pickaxe": true,
+    "has_stone_sword": true,
+    "has_furnace": true,
+    "has_crafting_table": true,
+    "has_enough_food": false,
+    "has_enclosed_shelter": true,
+    "before_night1_end_or_day2": false
+  },
+  "metrics": {
+    "events_total": 69,
+    "turns": 19,
+    "llm_calls": 19,
+    "tool_calls": 18,
+    "errors": 0,
+    "max_snapshot_tokens": 873,
+    "avg_llm_latency_ms": 4534.89,
+    "prompt_tokens_total": 45305,
+    "completion_tokens_total": 1220,
+    "advancements_count": 0,
+    "advancements_earned": [],
+    "max_food_count": 3,
+    "interrupts": 11,
+    "max_time_of_day": 9416,
+    "completion_time_of_day": null
+  }
+}
