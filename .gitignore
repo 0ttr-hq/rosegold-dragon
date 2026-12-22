@@ -1,0 +1,12 @@
+/bin/
+/lib/
+/.shards/
+*.dwarf
+.env
+harness/world/
+harness/data/
+runs/*/trace.jsonl
+runs/*/world/
+__pycache__/
+*.pyc
+.pytest_cache/
