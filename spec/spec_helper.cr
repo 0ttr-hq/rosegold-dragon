@@ -1,0 +1,5 @@
+require "spec"
+require "../src/brain/snapshot"
+require "../src/brain/client"
+require "../src/brain/planner"
+require "../src/telemetry/trace"

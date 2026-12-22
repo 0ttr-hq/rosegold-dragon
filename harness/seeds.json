@@ -1,0 +1,44 @@
+{
+  "fixed_seeds": [
+    {
+      "id": "forest-plains-01",
+      "seed": "1001",
+      "label": "Forest and Plains",
+      "notes": "Baseline temperate overworld start with accessible oak trees, open grassland, and shallow surface stone."
+    },
+    {
+      "id": "hills-coast-02",
+      "seed": "2048",
+      "label": "Hills and Coast",
+      "notes": "Uneven elevation near shoreline water to test pathfinding, elevation changes, and water avoidance."
+    },
+    {
+      "id": "savanna-plains-03",
+      "seed": "4099",
+      "label": "Savanna and Plains",
+      "notes": "Sparser tree cover across flat terrain to test wider block scanning and travel toward wood."
+    },
+    {
+      "id": "taiga-forest-04",
+      "seed": "7331",
+      "label": "Taiga and Forest",
+      "notes": "Dense canopy with mixed spruce and oak stands to test leaf clearance and obstacle recovery."
+    },
+    {
+      "id": "mixed-biome-05",
+      "seed": "9876",
+      "label": "Mixed Biome",
+      "notes": "Varied terrain boundary with rivers, forest pockets, and exposed hillsides for general robustness."
+    }
+  ],
+  "held_out_protocol": {
+    "milestone": "M4",
+    "description": "Milestone 4 final evaluation must run on freshly generated random 64-bit integer seeds that were never used during development or tuning.",
+    "seed_generation": "Generate N >= 5 independent seeds with Python secrets.randbits(63) immediately before the evaluation batch and record each seed, trace, and advancement snapshot alongside the commit SHA.",
+    "rules": [
+      "Do not reuse held-out seeds across tuning iterations.",
+      "Do not inject coordinates, world metadata, or seed knowledge into prompts or code.",
+      "Report pass rate, median wall-clock duration, and failure causes across all held-out seeds."
+    ]
+  }
+}

@@ -1,0 +1,21 @@
+services:
+  mc:
+    image: itzg/minecraft-server:java25
+    container_name: rosegold-dragon-eval
+    ports:
+      - "127.0.0.1:${MC_PORT:-25585}:25565"
+    environment:
+      EULA: "TRUE"
+      TYPE: "VANILLA"
+      VERSION: "26.1"
+      MEMORY: "2G"
+      ONLINE_MODE: "FALSE"
+      SPAWN_PROTECTION: "0"
+      MAX_TICK_TIME: "-1"
+      DIFFICULTY: "${MC_DIFFICULTY:-normal}"
+      LEVEL_SEED: "${MC_SEED:-1001}"
+      VIEW_DISTANCE: "8"
+      SIMULATION_DISTANCE: "8"
+      ENABLE_RCON: "false"
+    volumes:
+      - ./data:/data

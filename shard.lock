@@ -1,0 +1,18 @@
+version: 2.0
+shards:
+  habitat:
+    git: https://github.com/luckyframework/habitat.git
+    version: 0.4.9
+
+  minecraft-data:
+    git: https://github.com/rosegoldmc/minecraft-data.cr.git
+    version: 0.3.1
+
+  openssl_ext:
+    git: https://github.com/spider-gazelle/openssl_ext.git
+    version: 2.11.0
+
+  rosegold:
+    git: https://github.com/rosegoldmc/rosegold.cr.git
+    version: 0.13.0+git.commit.d06b12e585115c5af9732592744d280011b814d6
+

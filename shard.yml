@@ -1,0 +1,18 @@
+name: rosegold-dragon
+version: 0.1.0
+
+authors:
+  - 0ttr <hello@0ttr.com>
+
+targets:
+  rosegold-dragon:
+    main: src/main.cr
+
+crystal: ">= 1.17.0"
+
+license: MIT
+
+dependencies:
+  rosegold:
+    github: RosegoldMC/rosegold.cr
+    commit: d06b12e585115c5af9732592744d280011b814d6
