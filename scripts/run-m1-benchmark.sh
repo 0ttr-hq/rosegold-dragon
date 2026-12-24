@@ -50,7 +50,7 @@ for SEED_ID in $SEEDS; do
     --model "$MODEL" > "$SEED_DIR/run.log" 2>&1 || true
 
   # Extract the output directory from run-eval.sh's log
-  LATEST_RUN=$(grep -oP '(?<=^Output: ).*' "$SEED_DIR/run.log" 2>/dev/null || true)
+  LATEST_RUN=$(grep -oP '(?<=^Output: ).*' "$SEED_DIR/run.log" 2>/dev/null | tail -1 || true)
   if [ -n "$LATEST_RUN" ] && [ -d "$LATEST_RUN" ]; then
     cp -r "$LATEST_RUN"/* "$SEED_DIR/" 2>/dev/null || true
   fi
