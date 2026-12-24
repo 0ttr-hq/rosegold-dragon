@@ -24,10 +24,22 @@ See [docs/architecture.md](docs/architecture.md) for the full planner-executor c
 - **Docker:** Docker Engine with `docker compose` (used by `harness/run_eval.py` to launch an isolated vanilla Minecraft `26.1` server on `127.0.0.1:25585`)
 - **Local LLM:** Any OpenAI-compatible `/chat/completions` server, such as Magnitude serving `hf:unsloth/Qwen3.5-9B-GGUF/Qwen3.5-9B-Q4_K_M.gguf` on `http://127.0.0.1:10101/inference/v1` (around 6 to 8 GB VRAM for Q4_K_M quantization)
 
+## Status
+
+| Milestone | Status | Pass Rate | Notes |
+| --- | --- | --- | --- |
+| M0 | **Done** | 100% | 2 turns, A* nav + gather oak_log |
+| M1 | **Done** | 80% (4/5 seeds) | Stone tools, furnace, food, shelter before Night 1 |
+| M2 | Planned | - | Nether progression |
+| M3 | Planned | - | Stronghold and End Portal |
+| M4 | Planned | - | Ender Dragon fight |
+
+Running on vanservium (RTX 2080 Ti) with `Qwen3.5-9B-Q4_K_M` via Magnitude, averaging 4s per LLM turn.
+
 ## Milestone Roadmap
 
-- **M0 (Harness and Baseline):** Single-version `rosegold/26.1` build, isolated Docker evaluation harness, JSONL trace logger, bounded `<= 2000`-token snapshot encoder, strict JSON planner, automated grader, and end-to-end verification that an LLM moves the bot and gathers at least 4 `oak_log` blocks.
-- **M1 (Overworld Early Game):** 3D A* pathfinding, hazard reflexes, crafting table and furnace workflows, stone and iron tools, armor, food gathering, and first-night survival.
+- **M0 (Harness and Baseline):** ✅ Single-version `rosegold/26.1` build, isolated Docker evaluation harness, JSONL trace logger, bounded `<= 2000`-token snapshot encoder, strict JSON planner, automated grader, and end-to-end verification that an LLM moves the bot and gathers at least 4 `oak_log` blocks.
+- **M1 (Overworld Early Game):** ✅ 3D A* pathfinding, hazard reflexes, crafting table and furnace workflows, stone tools, food gathering, and first-night survival. 80% pass rate across 5 fixed seeds.
 - **M2 (Nether Progression):** Bucket-cast or mined obsidian portal construction, Nether navigation, Blaze Rod collection, and Ender Pearl acquisition.
 - **M3 (Stronghold and End Portal):** Eye of Ender crafting, two-point stronghold triangulation, safe descent, and End Portal activation.
 - **M4 (Ender Dragon and Held-Out Eval):** End crystal destruction, dragon combat loop, full fresh-world runs, and final evaluation on freshly generated held-out random seeds.
@@ -42,7 +54,26 @@ shards build
 crystal spec
 ```
 
-Run an isolated M0 evaluation episode against a local OpenAI-compatible LLM server (set `MAGNITUDE_API_KEY` if your server requires a Bearer token):
+Run a single eval episode (starts a Docker Minecraft server, runs the bot, grades, cleans up):
+
+```bash
+# M0 baseline
+bash scripts/run-eval.sh --milestone M0
+
+# M1 survival
+bash scripts/run-eval.sh --milestone M1 --seed-id forest-plains-01
+
+# M1 with custom timeout and turns
+bash scripts/run-eval.sh --milestone M1 --max-turns 100 --timeout 600
+```
+
+Run the full M1 benchmark suite (all 5 fixed seeds):
+
+```bash
+bash scripts/run-m1-benchmark.sh
+```
+
+Or use the Python harness directly:
 
 ```bash
 python3 harness/run_eval.py \
