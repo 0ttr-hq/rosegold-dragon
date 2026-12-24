@@ -49,8 +49,8 @@ for SEED_ID in $SEEDS; do
     --model-url "$MODEL_URL" \
     --model "$MODEL" > "$SEED_DIR/run.log" 2>&1 || true
 
-  # Copy the latest M1 run for this seed
-  LATEST_RUN=$(ls -td runs/*-m1-${SEED_ID} 2>/dev/null | head -1)
+  # Extract the output directory from run-eval.sh's log
+  LATEST_RUN=$(grep -oP '(?<=^Output: ).*' "$SEED_DIR/run.log" 2>/dev/null || true)
   if [ -n "$LATEST_RUN" ] && [ -d "$LATEST_RUN" ]; then
     cp -r "$LATEST_RUN"/* "$SEED_DIR/" 2>/dev/null || true
   fi

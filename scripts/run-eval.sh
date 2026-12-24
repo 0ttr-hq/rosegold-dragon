@@ -14,6 +14,16 @@
 
 set -euo pipefail
 
+# --- Cleanup trap: always tear down the Minecraft container on exit ---
+cleanup() {
+  if [ -n "${COMPOSE_STARTED:-}" ]; then
+    echo ""
+    echo "--- Cleaning up (trap) ---"
+    docker compose -p rosegold-dragon-eval -f harness/docker-compose.yml down -v 2>/dev/null || true
+  fi
+}
+trap cleanup EXIT
+
 REPO_DIR="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$REPO_DIR"
 
@@ -45,13 +55,12 @@ seeds = json.load(open('harness/seeds.json'))
 for s in seeds['fixed_seeds']:
     if s['id'] == '$SEED_ID':
         print(s['seed']); sys.exit(0)
-print('UNKNOWN'); sys.exit(1)
-")
-
-if [ "$SEED_VALUE" = "UNKNOWN" ]; then
+print('UNKNOWN', file=sys.stderr)
+sys.exit(1)
+" 2>/dev/null) || {
   echo "ERROR: Unknown seed-id '$SEED_ID'"
   exit 1
-fi
+}
 
 # Default max_turns by milestone
 if [ -z "$MAX_TURNS" ]; then
@@ -88,6 +97,9 @@ export MC_SEED=$SEED_VALUE
 
 echo "--- Starting Minecraft server ---"
 docker compose -p rosegold-dragon-eval -f harness/docker-compose.yml down -v 2>/dev/null || true
+# Wipe bind-mounted world data so MC_SEED takes effect (docker down -v doesn't delete host bind mounts)
+rm -rf harness/data
+COMPOSE_STARTED=1
 docker compose -p rosegold-dragon-eval -f harness/docker-compose.yml up -d
 
 WAIT_TIMEOUT=180
@@ -154,10 +166,7 @@ else
   echo "No score file generated"
 fi
 
-# Cleanup server
-echo ""
-echo "--- Cleaning up ---"
-docker compose -p rosegold-dragon-eval -f harness/docker-compose.yml down -v 2>/dev/null || true
+# Cleanup handled by EXIT trap
 
 echo ""
 echo "Output: $OUT_DIR"
