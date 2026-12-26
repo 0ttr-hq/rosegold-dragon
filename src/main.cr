@@ -683,7 +683,11 @@ module RosegoldDragon
         name = call.args["name"].as_s
         count = call.args["count"].as_i
         max_radius = call.args["max_radius"]?.try(&.as_i) || 48
-        exec = Skills::Gather.run(bot, name, count, max_radius, @trace)
+        is_night = is_m2 && Brain::ProgressM2.night_overworld?(
+          bot.world.name,
+          Brain::SnapshotBuilder.compute_time_of_day(bot.world.name, bot.world.time_of_day, @tick_counter),
+        )
+        exec = Skills::Gather.run(bot, name, count, max_radius, @trace, seal_staircase: is_night)
         clean_name = name.lchop("minecraft:")
         if clean_name == "oak_log" && exec.ok
           collected = exec.details["collected"]?.try(&.as_i) || 0

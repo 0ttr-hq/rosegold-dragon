@@ -6,320 +6,561 @@ require "../nav/executor"
 require "../telemetry/trace"
 require "./inventory_mgr"
 require "./safety"
+require "./build"
 
 module RosegoldDragon
   module Skills
     module Gather
       LEAF_BLOCK_SUFFIXES = ["_leaves"]
+      STATION_BLOCKS      = Set{"crafting_table", "furnace"}
+      CARDINAL_XZ         = [{1, 0}, {0, 1}, {-1, 0}, {0, -1}]
 
-      def self.run(
-        bot,
-        name : String,
-        count : Int32,
-        max_radius : Int32 = 48,
-        trace : Telemetry::Trace? = nil,
-      ) : ToolExecution
-        clean = name.lchop("minecraft:")
-        any_log = clean == "log" || clean == "any_log"
-        want_cobble = clean == "cobblestone" || clean == "stone"
-        want_berries = clean == "sweet_berry_bush" || clean == "sweet_berries"
-        inv_key = if want_cobble
-                    "cobblestone"
-                  elsif want_berries
-                    "sweet_berries"
-                  else
-                    clean
-                  end
+      struct CandidateBlock
+        getter name : String
+        getter pos : Nav::BlockPos
+        getter under_station : Bool
+        getter under_feet_column : Bool
 
-        search_blocks = if any_log
-                          InventoryMgr::WOOD_LOGS
-                        elsif want_cobble
-                          ["stone", "cobblestone"]
-                        elsif want_berries
-                          ["sweet_berry_bush"]
-                        else
-                          [clean]
-                        end
-
-        inv_before = count_target(bot, inv_key, any_log)
-        target_total = inv_before + count
-        broken_count = 0
-        attempts = 0
-        max_attempts = Math.max(count * 4, 14)
-        staircase_dug = false
-        deadline = Time.instant + 75.seconds
-
-        while bot.connected? && !bot.dead? && count_target(bot, inv_key, any_log) < target_total && attempts < max_attempts && Time.instant < deadline
-          attempts += 1
-          Safety.check_and_react(bot, trace)
-          break unless bot.connected? && !bot.dead?
-
-          candidates = find_candidates(bot, search_blocks, max_radius)
-
-          if candidates.empty? && want_cobble && !staircase_dug
-            staircase_dug = true
-            dig_staircase_for_stone(bot, trace)
-            candidates = find_candidates(bot, search_blocks, max_radius)
-          end
-
-          break if candidates.empty?
-
-          loc = bot.location
-          candidates.sort_by! do |snap|
-            dy = (snap.position.y - loc.y.floor).abs
-            horiz = Math.hypot((snap.position.x + 0.5) - loc.x, (snap.position.z + 0.5) - loc.z)
-            reachable_tier = dy <= 3 ? 0 : 1
-            {reachable_tier, horiz + dy * 2.0, snap.position.y}
-          end
-
-          target_snap = candidates.first
-          target = target_snap.position
-
-          approached = approach_target(bot, target, trace)
-          unless approached
-            clear_obstructing_leaves(bot)
-            approached = approach_target(bot, target, trace)
-          end
-          next unless approached
-
-          InventoryMgr.equip_best_tool(bot, target_snap.name)
-
-          if mine_block_confirmed(bot, target, target_snap.name)
-            broken_count += 1
-            collect_drops(bot, target, inv_key, any_log, target_total)
-          else
-            clear_obstructing_leaves(bot)
-          end
-        end
-
-        inv_after = count_target(bot, inv_key, any_log)
-        collected = inv_after - inv_before
-        ok = collected >= count
-
-        details = {
-          "block_name"       => JSON::Any.new(clean),
-          "requested"        => JSON::Any.new(count.to_i64),
-          "collected"        => JSON::Any.new(collected.to_i64),
-          "broken_count"     => JSON::Any.new(broken_count.to_i64),
-          "inventory_before" => JSON::Any.new(inv_before.to_i64),
-          "inventory_after"  => JSON::Any.new(inv_after.to_i64),
-          "attempts"         => JSON::Any.new(attempts.to_i64),
-        }
-        summary = "Gathered #{collected}/#{count} #{clean} (broken=#{broken_count}, total=#{inv_after})"
-        ToolExecution.new(ok, summary, details)
-      end
-
-      private def self.count_target(bot, clean : String, any_log : Bool) : Int32
-        if any_log
-          InventoryMgr::WOOD_LOGS.sum { |l| bot.inventory.count(l) }
-        else
-          bot.inventory.count(clean)
+        def initialize(
+          @name : String,
+          @pos : Nav::BlockPos,
+          @under_station : Bool = false,
+          @under_feet_column : Bool = false,
+        )
         end
       end
 
-      private def self.find_candidates(bot, names : Array(String), max_radius : Int32)
-        per_limit = names.size > 1 ? 8 : 24
-        results = [] of Rosegold::Bot::BlockSnapshot
-        names.each do |bname|
-          bot.find_blocks(bname, radius: max_radius, limit: per_limit).each do |snap|
-            results << snap
-          end
+      def self.filter_and_sort_candidates(
+        candidates : Array(CandidateBlock),
+        bot_x : Float64,
+        bot_y : Float64,
+        bot_z : Float64,
+        failed : Set(Nav::BlockPos),
+      ) : Array(CandidateBlock)
+        eligible = candidates.reject { |c| failed.includes?(c.pos) }
+        return [] of CandidateBlock if eligible.empty?
+
+        clean_tier = eligible.reject { |c| c.under_station || c.under_feet_column }
+        pool = if !clean_tier.empty?
+                 clean_tier
+               else
+                 no_station = eligible.reject(&.under_station)
+                 no_station.empty? ? eligible : no_station
+               end
+
+        floor_y = bot_y.floor
+        pool.sort_by do |c|
+          dy = (c.pos.y - floor_y).abs
+          horiz = Math.hypot((c.pos.x + 0.5) - bot_x, (c.pos.z + 0.5) - bot_z)
+          reachable_tier = dy <= 3 ? 0 : 1
+          {reachable_tier, horiz + dy * 2.0, c.pos.y}
         end
-        results
       end
 
-      private def self.approach_target(bot, target : Rosegold::Vec3i, trace : Telemetry::Trace?) : Bool
-        center = target.centered_3d
-        return true if (center - bot.eyes).length <= 4.0
+      def self.first_blocking_block(
+        world : Nav::WorldView,
+        eyes_x : Float64,
+        eyes_y : Float64,
+        eyes_z : Float64,
+        target : Nav::BlockPos,
+      ) : Nav::BlockPos?
+        tx = target.x + 0.5
+        ty = target.y + 0.5
+        tz = target.z + 0.5
+        dx = tx - eyes_x
+        dy = ty - eyes_y
+        dz = tz - eyes_z
+        dist = Math.sqrt(dx * dx + dy * dy + dz * dz)
+        return nil if dist < 0.25
 
-        # Prefer 3D A* when target is further than immediate reach
-        if (center - bot.eyes).length > 4.2
-          goal = Nav::BlockPos.new(target.x, target.y, target.z)
-          opts = Nav::PathOptions.new(
-            allow_dig: true,
-            allow_bridge: false,
-            allow_pillar: false,
-            max_nodes: 2500,
-            max_radius: 48,
-            goal_tolerance: 2,
-          )
-          Nav::Executor.navigate_to(bot, goal, trace, opts)
-          return true if (center - bot.eyes).length <= 4.3
+        steps = (dist / 0.2).floor.to_i32
+        1.upto(steps) do |i|
+          t = (i * 0.2) / dist
+          break if t >= 0.98
+          px = (eyes_x + dx * t).floor.to_i32
+          py = (eyes_y + dy * t).floor.to_i32
+          pz = (eyes_z + dz * t).floor.to_i32
+          pos = Nav::BlockPos.new(px, py, pz)
+          next if pos == target
+          return pos if world.solid?(pos)
         end
-
-        # Direct close-range approach fallback
-        3.times do
-          loc = bot.location
-          return true if (center - bot.eyes).length <= 4.0
-
-          dx = loc.x - (target.x + 0.5)
-          dz = loc.z - (target.z + 0.5)
-          horiz = Math.hypot(dx, dz)
-
-          goal_vec = if horiz > 2.2
-                       scale = 2.0 / horiz
-                       Rosegold::Vec3d.new(target.x + 0.5 + dx * scale, loc.y, target.z + 0.5 + dz * scale)
-                     else
-                       target.centered_floor.with_y(loc.y)
-                     end
-
-          begin
-            bot.move_to(goal_vec, stuck_timeout_ticks: 25)
-          rescue Rosegold::Physics::MovementStuck
-            clear_obstructing_leaves(bot)
-            nudge_unstuck(bot)
-          end
-
-          return true if (center - bot.eyes).length <= 4.3
-        end
-
-        (center - bot.eyes).length <= 4.5
+        nil
       end
 
-      # Digs a safe 1x2 staircase downward (checking hazards before every dig) until hitting stone.
-      private def self.dig_staircase_for_stone(bot, trace : Telemetry::Trace?) : Bool
-        world = Nav::RosegoldWorldView.new(bot)
-        dx = 1
-        dz = 0
+      def self.safe_collected_count(inv_before : Int32, inv_after : Int32) : Int32
+        Math.max(0, inv_after - inv_before)
+      end
 
-        16.times do
-          break unless bot.connected? && !bot.dead?
-          Safety.check_and_react(bot, trace)
+      {% if @top_level.has_constant?("Rosegold") %}
+        def self.run(
+          bot,
+          name : String,
+          count : Int32,
+          max_radius : Int32 = 48,
+          trace : Telemetry::Trace? = nil,
+          seal_staircase : Bool = false,
+        ) : ToolExecution
+          clean = name.lchop("minecraft:")
+          any_log = clean == "log" || clean == "any_log"
+          want_cobble = clean == "cobblestone" || clean == "stone"
+          want_berries = clean == "sweet_berry_bush" || clean == "sweet_berries"
+          inv_key = if want_cobble
+                      "cobblestone"
+                    elsif want_berries
+                      "sweet_berries"
+                    else
+                      clean
+                    end
 
-          # Check if stone is now visible nearby
-          return true unless bot.find_blocks("stone", radius: 6, limit: 1).empty?
+          search_blocks = if any_log
+                            InventoryMgr::WOOD_LOGS
+                          elsif want_cobble
+                            ["stone", "cobblestone"]
+                          elsif want_berries
+                            ["sweet_berry_bush"]
+                          else
+                            [clean]
+                          end
 
-          feet_vec = bot.location.block
-          feet = Nav::BlockPos.new(feet_vec.x, feet_vec.y, feet_vec.z)
-          next_col = feet.plus(dx, -1, dz)
+          inv_before = count_target(bot, inv_key, any_log)
+          target_total = inv_before + count
+          broken_count = 0
+          attempts = 0
+          max_attempts = Math.max(count * 4, 14)
+          staircase_dug = false
+          failed_targets = Set(Nav::BlockPos).new
+          consecutive_failures = 0
+          stop_reason : String? = nil
+          deadline = Time.instant + 75.seconds
+          world = Nav::RosegoldWorldView.new(bot)
 
-          # Ensure landing floor below next_col is solid and not hazardous/void
-          landing_floor = next_col.plus(0, -1, 0)
-          break if Nav::Hazards.void?(world, landing_floor.y)
-          floor_blk = world.block_name(landing_floor)
-          break unless floor_blk && world.solid?(landing_floor) && !Nav::Hazards.hazard?(floor_blk)
+          while bot.connected? && !bot.dead? && count_target(bot, inv_key, any_log) < target_total && attempts < max_attempts && Time.instant < deadline
+            attempts += 1
+            Safety.check_and_react(bot, trace)
+            break unless bot.connected? && !bot.dead?
 
-          # Dig head clearance (dx, 1, dz), mid (dx, 0, dz), and step-down (dx, -1, dz)
-          cells = [
-            feet.plus(dx, 1, dz),
-            feet.plus(dx, 0, dz),
-            next_col,
-          ]
+            loc = bot.location
+            raw_snaps = find_candidates(bot, search_blocks, max_radius)
+            cands = build_candidate_list(bot, raw_snaps, loc)
+            filtered = filter_and_sort_candidates(cands, loc.x, loc.y, loc.z, failed_targets)
 
-          safe = cells.all? do |c|
-            blk_name = world.block_name(c)
-            next false unless blk_name
-            next false if Nav::Hazards.hazard?(blk_name)
-            world.passable?(c) || Nav::Hazards.safe_to_dig?(world, c)
-          end
-          break unless safe
+            nearest_dist = if first = filtered.first?
+                             dx = (first.pos.x + 0.5) - loc.x
+                             dy = (first.pos.y + 0.5) - loc.y
+                             dz = (first.pos.z + 0.5) - loc.z
+                             Math.sqrt(dx * dx + dy * dy + dz * dz)
+                           else
+                             Float64::INFINITY
+                           end
 
-          cells.each do |c|
-            vec = Rosegold::Vec3i.new(c.x, c.y, c.z)
-            blk = bot.block_at(vec)
-            next unless blk && !Nav::WorldView.non_solid_block?(blk.name)
-            if blk.name == "stone" || blk.name == "cobblestone"
-              return true
+            if want_cobble && !staircase_dug && (filtered.empty? || nearest_dist > 6.0 || consecutive_failures >= 3)
+              staircase_dug = true
+              found_stone = dig_staircase_for_stone(bot, trace, failed_targets, seal_behind: seal_staircase)
+              if found_stone
+                consecutive_failures = 0
+              end
+              loc = bot.location
+              raw_snaps = find_candidates(bot, search_blocks, max_radius)
+              cands = build_candidate_list(bot, raw_snaps, loc)
+              filtered = filter_and_sort_candidates(cands, loc.x, loc.y, loc.z, failed_targets)
             end
-            InventoryMgr.equip_best_tool(bot, blk.name)
-            mine_block_confirmed(bot, vec, blk.name)
-          end
 
-          # Step down into the dug staircase
-          begin
-            bot.move_to(Rosegold::Vec3d.new(next_col.x + 0.5, next_col.y.to_f64, next_col.z + 0.5), stuck_timeout_ticks: 25)
-          rescue Rosegold::Physics::MovementStuck
-            break
-          end
-        end
+            if filtered.empty?
+              stop_reason ||= "no_candidates"
+              break
+            end
 
-        !bot.find_blocks("stone", radius: 8, limit: 1).empty?
-      end
+            target_cand = filtered.first
+            target_pos = target_cand.pos
+            target = Rosegold::Vec3i.new(target_pos.x, target_pos.y, target_pos.z)
 
-      private def self.mine_block_confirmed(bot, target : Rosegold::Vec3i, expected_name : String) : Bool
-        current = bot.block_at(target)
-        return true if current.nil? || current.name == "air" || current.name != expected_name
+            approached = approach_target(bot, target, trace)
+            unless approached
+              clear_obstructing_leaves(bot)
+              approached = approach_target(bot, target, trace)
+            end
+            unless approached && (target.centered_3d - bot.eyes).length <= 4.5
+              failed_targets.add(target_pos)
+              consecutive_failures += 1
+              stop_reason = "out_of_reach"
+              break if consecutive_failures >= 3 && (!want_cobble || staircase_dug)
+              next
+            end
 
-        bot.look_at(target.centered_3d)
-        est_ticks = begin
-          bot.estimated_break_ticks(expected_name)
-        rescue
-          80
-        end
-        max_ticks = est_ticks + 25
-        broken = false
+            InventoryMgr.equip_best_tool(bot, target_cand.name)
+            if want_cobble
+              unless ensure_pickaxe_equipped(bot)
+                stop_reason = "no_pickaxe"
+                break
+              end
+            end
 
-        begin
-          bot.start_digging
-          max_ticks.times do
-            break unless bot.connected?
-            bot.wait_tick
-            check = bot.block_at(target)
-            if check.nil? || check.name == "air" || check.name != expected_name
-              broken = true
+            eyes = bot.eyes
+            if blocker_pos = first_blocking_block(world, eyes.x, eyes.y, eyes.z, target_pos)
+              blocker_name = world.block_name(blocker_pos).try(&.lchop("minecraft:"))
+              if blocker_name.nil? || STATION_BLOCKS.includes?(blocker_name) || !Nav::Hazards.safe_to_dig?(world, blocker_pos)
+                failed_targets.add(target_pos)
+                consecutive_failures += 1
+                stop_reason = "blocked_by_#{blocker_name || "obstacle"}"
+                break if consecutive_failures >= 3 && (!want_cobble || staircase_dug)
+                next
+              else
+                blocker_vec = Rosegold::Vec3i.new(blocker_pos.x, blocker_pos.y, blocker_pos.z)
+                InventoryMgr.equip_best_tool(bot, blocker_name)
+                mine_block_confirmed(bot, blocker_vec, blocker_name, allow_clear_blocker: false)
+                InventoryMgr.equip_best_tool(bot, target_cand.name)
+              end
+            end
+
+            before_dig_inv = count_target(bot, inv_key, any_log)
+            broken, reason = mine_block_confirmed(bot, target, target_cand.name)
+            if broken
+              broken_count += 1
+              collect_drops(bot, target, inv_key, any_log, target_total)
+              after_dig_inv = count_target(bot, inv_key, any_log)
+              if !want_cobble || after_dig_inv > before_dig_inv
+                consecutive_failures = 0
+              else
+                failed_targets.add(target_pos)
+                consecutive_failures += 1
+                stop_reason = "no_drop_collected"
+              end
+            else
+              failed_targets.add(target_pos)
+              consecutive_failures += 1
+              stop_reason = reason
+              clear_obstructing_leaves(bot) if reason == "no_los_or_out_of_reach"
+            end
+
+            if consecutive_failures >= 3 && (!want_cobble || staircase_dug)
+              stop_reason ||= "consecutive_failures"
               break
             end
           end
-        ensure
-          bot.stop_digging if bot.connected?
+
+          inv_after = count_target(bot, inv_key, any_log)
+          collected = safe_collected_count(inv_before, inv_after)
+          stop_reason = "bot_died" if bot.dead?
+          ok = !bot.dead? && collected >= count
+
+          details = {
+            "block_name"       => JSON::Any.new(clean),
+            "requested"        => JSON::Any.new(count.to_i64),
+            "collected"        => JSON::Any.new(collected.to_i64),
+            "broken_count"     => JSON::Any.new(broken_count.to_i64),
+            "inventory_before" => JSON::Any.new(inv_before.to_i64),
+            "inventory_after"  => JSON::Any.new(inv_after.to_i64),
+            "attempts"         => JSON::Any.new(attempts.to_i64),
+            "stop_reason"      => JSON::Any.new(stop_reason || ""),
+          }
+          summary = if ok
+                      "Gathered #{collected}/#{count} #{clean} (broken=#{broken_count}, total=#{inv_after})"
+                    else
+                      "Gathered #{collected}/#{count} #{clean} (broken=#{broken_count}, total=#{inv_after}, reason=#{stop_reason || "incomplete"})"
+                    end
+          ToolExecution.new(ok, summary, details)
         end
 
-        bot.wait_tick if bot.connected?
-        broken
-      end
-
-      private def self.collect_drops(bot, target : Rosegold::Vec3i, clean : String, any_log : Bool, target_total : Int32) : Nil
-        begin
-          bot.move_to(target.centered_floor.with_y(bot.location.y), stuck_timeout_ticks: 20)
-        rescue Rosegold::Physics::MovementStuck
-          # Continue to item scan
-        end
-
-        15.times do
-          break unless bot.connected?
-          break if count_target(bot, clean, any_log) >= target_total
-
-          if item_ent = bot.nearest_entity(max_distance: 5.0) { |e| e.type == "item" }
-            begin
-              bot.move_to(item_ent.position.with_y(bot.location.y), stuck_timeout_ticks: 15)
-            rescue Rosegold::Physics::MovementStuck
-              bot.wait_tick
-            end
-          else
-            bot.wait_tick
+        private def self.build_candidate_list(
+          bot,
+          snaps : Array(Rosegold::Bot::BlockSnapshot),
+          loc : Rosegold::Vec3d,
+        ) : Array(CandidateBlock)
+          feet = loc.block
+          snaps.map do |snap|
+            above_name = bot.block_at(snap.position.up).try(&.name.lchop("minecraft:"))
+            under_station = !above_name.nil? && STATION_BLOCKS.includes?(above_name)
+            under_feet = snap.position.x == feet.x && snap.position.z == feet.z && snap.position.y < feet.y
+            CandidateBlock.new(
+              name: snap.name,
+              pos: Nav::BlockPos.new(snap.position.x, snap.position.y, snap.position.z),
+              under_station: under_station,
+              under_feet_column: under_feet,
+            )
           end
         end
-      end
 
-      private def self.clear_obstructing_leaves(bot) : Nil
-        feet = bot.location.block
-        offsets = [
-          {0, 1, 0}, {1, 0, 0}, {-1, 0, 0}, {0, 0, 1}, {0, 0, -1},
-          {1, 1, 0}, {-1, 1, 0}, {0, 1, 1}, {0, 1, -1},
-        ]
-        offsets.each do |dx, dy, dz|
-          pos = feet.plus(dx, dy, dz)
-          blk = bot.block_at(pos)
-          next unless blk
-          next unless LEAF_BLOCK_SUFFIXES.any? { |suffix| blk.name.ends_with?(suffix) }
-          mine_block_confirmed(bot, pos, blk.name)
+        private def self.ensure_pickaxe_equipped(bot) : Bool
+          held = bot.main_hand
+          return true if !held.empty? && InventoryMgr::PICKAXES.includes?(held.name.lchop("minecraft:"))
+
+          inv = InventoryMgr.snapshot_inventory(bot)
+          pick = InventoryMgr::PICKAXES.find { |p| inv.fetch(p, 0) > 0 }
+          return false unless pick
+
+          bot.inventory.pick(pick)
+          bot.wait_tick if bot.connected?
+          held_after = bot.main_hand
+          !held_after.empty? && InventoryMgr::PICKAXES.includes?(held_after.name.lchop("minecraft:"))
         end
-      end
 
-      private def self.nudge_unstuck(bot) : Nil
-        bot.start_jump
-        bot.wait_ticks(4) if bot.connected?
-        loc = bot.location
-        yaw_rad = (bot.yaw.to_f64 + 90.0) * Math::PI / 180.0
-        side = Rosegold::Vec3d.new(loc.x - Math.sin(yaw_rad) * 1.5, loc.y, loc.z + Math.cos(yaw_rad) * 1.5)
-        begin
-          bot.move_to(side, stuck_timeout_ticks: 15)
-        rescue Rosegold::Physics::MovementStuck
+        private def self.count_target(bot, clean : String, any_log : Bool) : Int32
+          if any_log
+            InventoryMgr::WOOD_LOGS.sum { |l| bot.inventory.count(l) }
+          else
+            bot.inventory.count(clean)
+          end
+        end
+
+        private def self.find_candidates(bot, names : Array(String), max_radius : Int32)
+          per_limit = names.size > 1 ? 8 : 24
+          results = [] of Rosegold::Bot::BlockSnapshot
+          names.each do |bname|
+            bot.find_blocks(bname, radius: max_radius, limit: per_limit).each do |snap|
+              results << snap
+            end
+          end
+          results
+        end
+
+        private def self.approach_target(bot, target : Rosegold::Vec3i, trace : Telemetry::Trace?) : Bool
+          center = target.centered_3d
+          return true if (center - bot.eyes).length <= 4.0
+
+          # Prefer 3D A* when target is further than immediate reach
+          if (center - bot.eyes).length > 4.2
+            goal = Nav::BlockPos.new(target.x, target.y, target.z)
+            opts = Nav::PathOptions.new(
+              allow_dig: true,
+              allow_bridge: false,
+              allow_pillar: false,
+              max_nodes: 2500,
+              max_radius: 48,
+              goal_tolerance: 2,
+            )
+            Nav::Executor.navigate_to(bot, goal, trace, opts)
+            return true if (center - bot.eyes).length <= 4.3
+          end
+
+          # Direct close-range approach fallback
+          3.times do
+            loc = bot.location
+            return true if (center - bot.eyes).length <= 4.0
+
+            dx = loc.x - (target.x + 0.5)
+            dz = loc.z - (target.z + 0.5)
+            horiz = Math.hypot(dx, dz)
+
+            goal_vec = if horiz > 2.2
+                         scale = 2.0 / horiz
+                         Rosegold::Vec3d.new(target.x + 0.5 + dx * scale, loc.y, target.z + 0.5 + dz * scale)
+                       else
+                         target.centered_floor.with_y(loc.y)
+                       end
+
+            begin
+              bot.move_to(goal_vec, stuck_timeout_ticks: 25)
+            rescue Rosegold::Physics::MovementStuck
+              clear_obstructing_leaves(bot)
+              nudge_unstuck(bot)
+            end
+
+            return true if (center - bot.eyes).length <= 4.3
+          end
+
+          (center - bot.eyes).length <= 4.5
+        end
+
+        # Digs a safe 1x2 staircase downward (checking hazards before every dig) until exposing stone.
+        private def self.dig_staircase_for_stone(
+          bot,
+          trace : Telemetry::Trace?,
+          failed_targets : Set(Nav::BlockPos),
+          seal_behind : Bool = false,
+        ) : Bool
+          world = Nav::RosegoldWorldView.new(bot)
+          sealed = false
+          steps_done = 0
+
+          CARDINAL_XZ.each do |dx, dz|
+            16.times do
+              break unless bot.connected? && !bot.dead?
+              Safety.check_and_react(bot, trace)
+
+              feet_vec = bot.location.block
+              feet = Nav::BlockPos.new(feet_vec.x, feet_vec.y, feet_vec.z)
+              next_col = feet.plus(dx, -1, dz)
+
+              # Ensure landing floor below next_col is solid and not hazardous/void
+              landing_floor = next_col.plus(0, -1, 0)
+              break if Nav::Hazards.void?(world, landing_floor.y)
+              floor_blk = world.block_name(landing_floor)
+              break unless floor_blk && world.solid?(landing_floor) && !Nav::Hazards.hazard?(floor_blk)
+
+              cells = [
+                feet.plus(dx, 1, dz),
+                feet.plus(dx, 0, dz),
+                next_col,
+              ]
+
+              safe = cells.all? do |c|
+                blk_name = world.block_name(c)
+                next false unless blk_name
+                next false if Nav::Hazards.hazard?(blk_name)
+                world.passable?(c) || Nav::Hazards.safe_to_dig?(world, c)
+              end
+              break unless safe
+
+              hit_stone = false
+              cells.each do |c|
+                vec = Rosegold::Vec3i.new(c.x, c.y, c.z)
+                blk = bot.block_at(vec)
+                next unless blk && !Nav::WorldView.non_solid_block?(blk.name)
+                if (blk.name == "stone" || blk.name == "cobblestone") && !failed_targets.includes?(c)
+                  hit_stone = true
+                  break
+                end
+                InventoryMgr.equip_best_tool(bot, blk.name)
+                mine_block_confirmed(bot, vec, blk.name)
+              end
+
+              return true if hit_stone
+
+              # Step down into the dug staircase
+              begin
+                bot.move_to(Rosegold::Vec3d.new(next_col.x + 0.5, next_col.y.to_f64, next_col.z + 0.5), stuck_timeout_ticks: 25)
+                steps_done += 1
+                if seal_behind && !sealed && steps_done == 2
+                  Build.seal_staircase_behind(bot, next_col, dx, dz)
+                  sealed = true
+                end
+              rescue Rosegold::Physics::MovementStuck
+                break
+              end
+            end
+          end
+
+          false
+        end
+
+        private def self.mine_block_confirmed(
+          bot,
+          target : Rosegold::Vec3i,
+          expected_name : String,
+          allow_clear_blocker : Bool = true,
+        ) : {Bool, String}
+          current = bot.block_at(target)
+          return {true, "already_gone"} if current.nil? || current.name == "air" || current.name != expected_name
+
+          bot.look_at(target.centered_3d)
+          est_ticks = begin
+            bot.estimated_break_ticks(expected_name)
+          rescue
+            80
+          end
+          max_ticks = est_ticks + 25
+          broken = false
+          reason = "dig_timeout"
+          nil_target_ticks = 0
+          world = Nav::RosegoldWorldView.new(bot)
+          retry_blocker : {Rosegold::Vec3i, String}? = nil
+
+          begin
+            bot.start_digging
+            max_ticks.times do |tick_idx|
+              break unless bot.connected?
+              bot.wait_tick
+              check = bot.block_at(target)
+              if check.nil? || check.name == "air" || check.name != expected_name
+                broken = true
+                reason = "ok"
+                break
+              end
+
+              if tick_idx >= 2
+                actual = bot.block_break_target
+                if actual && actual != target
+                  actual_name = bot.block_at(actual).try(&.name.lchop("minecraft:"))
+                  if actual_name && STATION_BLOCKS.includes?(actual_name)
+                    reason = "blocked_by_#{actual_name}"
+                  elsif actual_name && allow_clear_blocker && Nav::Hazards.safe_to_dig?(world, Nav::BlockPos.new(actual.x, actual.y, actual.z))
+                    retry_blocker = {actual, actual_name}
+                    reason = "wrong_block_in_los"
+                  else
+                    reason = "wrong_block_in_los"
+                  end
+                  break
+                elsif actual.nil? && bot.block_break_progress == 0.0_f32
+                  nil_target_ticks += 1
+                  if nil_target_ticks >= 10
+                    reason = "no_los_or_out_of_reach"
+                    break
+                  end
+                else
+                  nil_target_ticks = 0
+                end
+              end
+            end
+          ensure
+            bot.stop_digging if bot.connected?
+          end
+
+          bot.wait_tick if bot.connected?
+
+          if !broken && allow_clear_blocker && (rb = retry_blocker)
+            b_pos, b_name = rb
+            InventoryMgr.equip_best_tool(bot, b_name)
+            mine_block_confirmed(bot, b_pos, b_name, allow_clear_blocker: false)
+            InventoryMgr.equip_best_tool(bot, expected_name)
+            return mine_block_confirmed(bot, target, expected_name, allow_clear_blocker: false)
+          end
+
+          {broken, reason}
+        end
+
+        private def self.collect_drops(bot, target : Rosegold::Vec3i, clean : String, any_log : Bool, target_total : Int32) : Nil
+          begin
+            bot.move_to(target.centered_floor.with_y(bot.location.y), stuck_timeout_ticks: 20)
+          rescue Rosegold::Physics::MovementStuck
+            # Continue to item scan
+          end
+
+          15.times do
+            break unless bot.connected?
+            break if count_target(bot, clean, any_log) >= target_total
+
+            if item_ent = bot.nearest_entity(max_distance: 5.0) { |e| e.type == "item" }
+              begin
+                bot.move_to(item_ent.position.with_y(bot.location.y), stuck_timeout_ticks: 15)
+              rescue Rosegold::Physics::MovementStuck
+                bot.wait_tick
+              end
+            else
+              bot.wait_tick
+            end
+          end
+        end
+
+        private def self.clear_obstructing_leaves(bot) : Nil
+          feet = bot.location.block
+          offsets = [
+            {0, 1, 0}, {1, 0, 0}, {-1, 0, 0}, {0, 0, 1}, {0, 0, -1},
+            {1, 1, 0}, {-1, 1, 0}, {0, 1, 1}, {0, 1, -1},
+          ]
+          offsets.each do |dx, dy, dz|
+            pos = feet.plus(dx, dy, dz)
+            blk = bot.block_at(pos)
+            next unless blk
+            next unless LEAF_BLOCK_SUFFIXES.any? { |suffix| blk.name.ends_with?(suffix) }
+            mine_block_confirmed(bot, pos, blk.name, allow_clear_blocker: false)
+          end
+        end
+
+        private def self.nudge_unstuck(bot) : Nil
+          bot.start_jump
           bot.wait_ticks(4) if bot.connected?
-        ensure
-          bot.stop_jump if bot.connected?
+          loc = bot.location
+          yaw_rad = (bot.yaw.to_f64 + 90.0) * Math::PI / 180.0
+          side = Rosegold::Vec3d.new(loc.x - Math.sin(yaw_rad) * 1.5, loc.y, loc.z + Math.cos(yaw_rad) * 1.5)
+          begin
+            bot.move_to(side, stuck_timeout_ticks: 15)
+          rescue Rosegold::Physics::MovementStuck
+            bot.wait_ticks(4) if bot.connected?
+          ensure
+            bot.stop_jump if bot.connected?
+          end
         end
-      end
+      {% end %}
     end
   end
 end
