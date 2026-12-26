@@ -29,6 +29,7 @@ module RosegoldDragon
         item_name : String,
         count : Int32 = 1,
         trace : Telemetry::Trace? = nil,
+        pickup_station : Bool = false,
       ) : ToolExecution
         Safety.check_and_react(bot, trace)
         inv = InventoryMgr.snapshot_inventory(bot)
@@ -110,6 +111,12 @@ module RosegoldDragon
             "y" => JSON::Any.new(tp.y.to_i64),
             "z" => JSON::Any.new(tp.z.to_i64),
           })
+          {% if @top_level.has_constant?("Rosegold") %}
+            if pickup_station && placed_table
+              picked_up = pickup_station_block(bot, tp, "crafting_table")
+              details["picked_up_table"] = JSON::Any.new(picked_up)
+            end
+          {% end %}
         end
 
         summary = ok ? "Crafted #{delta}x #{resolved} (total=#{after_count})" : "Failed to craft #{resolved} (total=#{after_count})"
@@ -464,6 +471,57 @@ module RosegoldDragon
           nil
         end
 
+        def self.pickup_station_block(bot, pos : Rosegold::Vec3i, block_name : String) : Bool
+          return false unless bot.connected? && !bot.dead?
+          return false unless (pos.centered_3d - bot.eyes).length <= 4.3
+          cur = bot.block_at(pos)
+          return false unless cur && cur.name.lchop("minecraft:") == block_name
+
+          before = bot.inventory.count(block_name)
+          InventoryMgr.equip_best_tool(bot, block_name)
+          bot.look_at(pos.centered_3d)
+          est = begin
+            bot.estimated_break_ticks(block_name)
+          rescue
+            60
+          end
+          broken = false
+          begin
+            bot.start_digging
+            (est + 20).times do
+              break unless bot.connected? && !bot.dead?
+              bot.wait_tick
+              chk = bot.block_at(pos)
+              if chk.nil? || Nav::WorldView.non_solid_block?(chk.name)
+                broken = true
+                break
+              end
+            end
+          ensure
+            bot.stop_digging if bot.connected?
+          end
+          return false unless broken
+
+          15.times do
+            break unless bot.connected? && !bot.dead?
+            return true if bot.inventory.count(block_name) > before
+            if item_ent = bot.nearest_entity(max_distance: 4.5) { |e| e.type == "item" }
+              begin
+                bot.move_to(item_ent.position.with_y(bot.location.y), stuck_timeout_ticks: 12)
+              rescue Rosegold::Physics::MovementStuck
+                bot.wait_tick
+              end
+            else
+              begin
+                bot.move_to(pos.centered_floor.with_y(bot.location.y), stuck_timeout_ticks: 10)
+              rescue Rosegold::Physics::MovementStuck
+                bot.wait_tick
+              end
+            end
+          end
+          bot.inventory.count(block_name) > before
+        end
+
         def self.navigate_near(bot, target : Rosegold::Vec3i, trace : Telemetry::Trace?) : Bool
           dy = (target.y - bot.location.y.floor).abs
           return true if (target.centered_3d - bot.eyes).length <= 3.8 && dy <= 2
@@ -512,6 +570,7 @@ module RosegoldDragon
         count : Int32 = 1,
         fuel : String = "auto",
         trace : Telemetry::Trace? = nil,
+        pickup_station : Bool = false,
       ) : ToolExecution
         Safety.check_and_react(bot, trace)
         clean_input = input_item.lchop("minecraft:")
@@ -621,6 +680,12 @@ module RosegoldDragon
           "smelted_count"  => JSON::Any.new(confirmed_count.to_i64),
           "placed_furnace" => JSON::Any.new(placed_furnace),
         }
+        {% if @top_level.has_constant?("Rosegold") %}
+          if pickup_station && ok && furnace_pos && (placed_furnace || bot.inventory.count("furnace") == 0)
+            picked_up = Craft.pickup_station_block(bot, furnace_pos, "furnace")
+            details["picked_up_furnace"] = JSON::Any.new(picked_up)
+          end
+        {% end %}
         summary = ok ? "Smelted #{confirmed_count}x #{smelted_item} from #{clean_input} using #{resolved_fuel}" : "Smelted 0 items from #{clean_input}"
         ToolExecution.new(ok, summary, details)
       end

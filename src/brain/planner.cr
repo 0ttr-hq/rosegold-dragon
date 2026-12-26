@@ -160,12 +160,10 @@ module RosegoldDragon
       inventory, nearby_blocks, threats, others, recent_outcomes, and goal.
 
       Rules, in priority order:
-      1. health <= 8 or threats within 6 blocks while health <= 12: call retreat {"to":"cover"}, then eat_food.
-      2. food <= 8: call eat_food.
-      3. Otherwise do the "Recommended next step" in goal.
-      4. If the last 2 recent_outcomes for that same tool have ok=false, do the "Fallback" in goal instead.
-      5. In the_nether never call explore or build_shelter; use nether_travel and retreat.
-      6. Never invent tools, arguments, or coordinates. Use coordinates only from memory, nearby_blocks, or threats.
+      1. Follow the "Recommended next step" in goal (it already handles survival, night, health, food, and threats).
+      2. If the last 2 recent_outcomes for that same tool have ok=false, do the "Fallback" in goal instead.
+      3. In the_nether never call explore or build_shelter; use nether_travel and retreat.
+      4. Never invent tools, arguments, or coordinates. Use coordinates only from memory, nearby_blocks, threats, or goal.
 
       Tools:
       PROMPT

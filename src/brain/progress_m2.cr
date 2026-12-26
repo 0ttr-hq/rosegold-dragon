@@ -47,8 +47,8 @@ module RosegoldDragon
       end
 
       struct Flags
-        property placed_crafting_table : Bool
-        property placed_furnace : Bool
+        property nearby_crafting_table : Bool
+        property nearby_furnace : Bool
         property portal_lit : Bool
         property entered_nether : Bool
         property gravel_broken : Int32
@@ -61,10 +61,24 @@ module RosegoldDragon
         property nearby_berries : Bool
         property last_hunt_failed : Bool
         property offhand_shield : Bool
+        property health : Float64
+        property food_bar : Int32
+        property time_of_day : Int64
+        property in_shelter : Bool
+        property nearest_threat_dist : Float64?
+        property turns_in_stage : Int32
+        property consecutive_same_rec : Int32
+        property recent_tool_failures : Int32
+        property last_tool : String?
+        property last_tool_noop : Bool
+        property death_age_seconds : Int32?
+        property death_distance : Float64?
+        property death_recovery_attempts : Int32
+        property explore_direction : String
 
         def initialize(
-          @placed_crafting_table : Bool = false,
-          @placed_furnace : Bool = false,
+          @nearby_crafting_table : Bool = false,
+          @nearby_furnace : Bool = false,
           @portal_lit : Bool = false,
           @entered_nether : Bool = false,
           @gravel_broken : Int32 = 0,
@@ -77,6 +91,20 @@ module RosegoldDragon
           @nearby_berries : Bool = false,
           @last_hunt_failed : Bool = false,
           @offhand_shield : Bool = false,
+          @health : Float64 = 20.0,
+          @food_bar : Int32 = 20,
+          @time_of_day : Int64 = 0_i64,
+          @in_shelter : Bool = false,
+          @nearest_threat_dist : Float64? = nil,
+          @turns_in_stage : Int32 = 0,
+          @consecutive_same_rec : Int32 = 0,
+          @recent_tool_failures : Int32 = 0,
+          @last_tool : String? = nil,
+          @last_tool_noop : Bool = false,
+          @death_age_seconds : Int32? = nil,
+          @death_distance : Float64? = nil,
+          @death_recovery_attempts : Int32 = 0,
+          @explore_direction : String = "east",
         )
         end
       end
@@ -112,8 +140,8 @@ module RosegoldDragon
         in_nether = dim == "the_nether"
         been_to_nether = in_nether || flags.entered_nether
 
-        has_table = flags.placed_crafting_table || inv_count(inventory, "crafting_table") > 0
-        has_furnace = flags.placed_furnace || inv_count(inventory, "furnace") > 0
+        has_table = flags.nearby_crafting_table || inv_count(inventory, "crafting_table") > 0
+        has_furnace = flags.nearby_furnace || inv_count(inventory, "furnace") > 0
         has_stone_or_better_pick = ["stone_pickaxe", "iron_pickaxe", "diamond_pickaxe", "netherite_pickaxe"].any? do |item|
           inv_count(inventory, item) > 0
         end
@@ -121,7 +149,7 @@ module RosegoldDragon
           inv_count(inventory, item) > 0
         end
         food_count = Skills::InventoryMgr.total_food_count(inventory)
-        s0_done = has_table && has_furnace && has_stone_or_better_pick && has_sword && food_count >= 8
+        s0_done = has_table && has_furnace && has_stone_or_better_pick && has_sword
 
         has_iron_pick = ["iron_pickaxe", "diamond_pickaxe", "netherite_pickaxe"].any? do |item|
           inv_count(inventory, item) > 0
@@ -150,7 +178,7 @@ module RosegoldDragon
         cur_dir = CARDINALS[dir_idx % 4]
         next_dir = CARDINALS[(dir_idx + 1) % 4]
 
-        stage, recommended, fallback, complete_m2 =
+        stage, stage_rec, stage_fb, complete_m2 =
           if been_to_nether && blaze_rods >= 6
             rec = if ender_pearls >= 16
                     "done {}"
@@ -174,14 +202,32 @@ module RosegoldDragon
               false,
             }
           elsif s3_done || flags.portal_lit
+            rec = if food_count < 6
+                    if flags.nearby_berries
+                      "gather_blocks {\"name\": \"sweet_berry_bush\", \"count\": #{Math.max(2, 6 - food_count)}}"
+                    elsif flags.nearby_passive_food && !flags.last_hunt_failed
+                      "hunt_mobs {\"mob_type\": \"food\", \"count\": 4}"
+                    else
+                      "explore {\"distance\": 32}"
+                    end
+                  else
+                    "enter_portal {}"
+                  end
             fb = if wp = memory.get("home_portal")
                    "move_to {\"x\": #{wp.x}, \"y\": #{wp.y}, \"z\": #{wp.z}} then enter_portal {}"
                  else
-                   "move_to portal coordinates then enter_portal {}"
+                   "explore {\"distance\": 32}"
                  end
-            {Stage::S4Enter, "enter_portal {}", fb, false}
+            {Stage::S4Enter, rec, fb, false}
+          elsif s2_done && has_sword
+            fb = if flags.nearby_obsidian
+                   "build_portal {\"method\": \"repair\"}"
+                 else
+                   "explore {\"distance\": 32}"
+                 end
+            {Stage::S3Portal, "build_portal {\"method\": \"auto\"}", fb, false}
           elsif !s0_done
-            rec = s0_recommended(inventory, has_table, has_furnace, has_stone_or_better_pick, has_sword, food_count, flags)
+            rec = s0_recommended(inventory, has_table, has_furnace, has_stone_or_better_pick, has_sword)
             {Stage::S0BaseKit, rec, "explore {\"distance\": 32}", false}
           elsif !s1_done
             deficit = iron_needed_for_kit - iron_ingots
@@ -202,6 +248,19 @@ module RosegoldDragon
                  end
             {Stage::S3Portal, "build_portal {\"method\": \"auto\"}", fb, false}
           end
+
+        recommended, fallback = apply_survival_priority(
+          stage_rec: stage_rec,
+          stage_fb: stage_fb,
+          inventory: inventory,
+          dim: dim,
+          in_nether: in_nether,
+          memory: memory,
+          flags: flags,
+          food_count: food_count,
+          has_sword: has_sword,
+          cur_dir: cur_dir,
+        )
 
         progress = build_progress(
           stage: stage,
@@ -244,14 +303,77 @@ module RosegoldDragon
         inv.fetch(item, 0) + inv.fetch("minecraft:#{item}", 0)
       end
 
+      private def self.apply_survival_priority(
+        *,
+        stage_rec : String,
+        stage_fb : String,
+        inventory : Hash(String, Int32),
+        dim : String,
+        in_nether : Bool,
+        memory : Memory,
+        flags : Flags,
+        food_count : Int32,
+        has_sword : Bool,
+        cur_dir : String,
+      ) : {String, String}
+        threat_close = !flags.nearest_threat_dist.nil? && flags.nearest_threat_dist.not_nil! <= 6.0
+        already_in_cover = flags.in_shelter || flags.last_tool == "retreat"
+
+        rec = stage_rec
+        fb = stage_fb
+
+        if food_count > 0 &&
+           (flags.food_bar <= 8 ||
+           (flags.health <= 12.0 && flags.food_bar < 20) ||
+           (flags.health <= 10.0 && inv_count(inventory, "golden_apple") > 0)) &&
+           !(flags.last_tool == "eat_food" && flags.last_tool_noop)
+          rec = "eat_food {}"
+          fb = flags.in_shelter ? stage_fb : "retreat {\"to\": \"cover\"}"
+        elsif threat_close && flags.health < 10.0 && !already_in_cover
+          rec = "retreat {\"to\": \"cover\"}"
+          fb = "wait_or_unstuck {\"ticks\": 40}"
+        elsif (death_wp = memory.get("death")) &&
+              death_wp.dimension == dim &&
+              !flags.death_distance.nil? && flags.death_distance.not_nil! <= 80.0 &&
+              !flags.death_age_seconds.nil? && flags.death_age_seconds.not_nil! < 240 &&
+              flags.death_recovery_attempts < 2
+          rec = "move_to {\"x\": #{death_wp.x}, \"y\": #{death_wp.y}, \"z\": #{death_wp.z}}"
+          fb = stage_rec
+        elsif !in_nether && flags.health <= 8.0 && food_count == 0
+          if flags.nearby_berries
+            rec = "gather_blocks {\"name\": \"sweet_berry_bush\", \"count\": 4}"
+            fb = stage_rec
+          elsif flags.nearby_passive_food && !flags.last_hunt_failed
+            rec = "hunt_mobs {\"mob_type\": \"food\", \"count\": 4}"
+            fb = stage_rec
+          elsif flags.food_bar < 18
+            rec = "explore {\"distance\": 32}"
+            fb = stage_rec
+          end
+        elsif !in_nether && food_count < 8 && has_sword && flags.nearby_passive_food && !flags.last_hunt_failed && !stage_rec.starts_with?("hunt_mobs ")
+          rec = "hunt_mobs {\"mob_type\": \"food\", \"count\": 4}"
+          fb = stage_rec
+        end
+
+        if flags.last_tool_noop && (lt = flags.last_tool) &&
+           {"retreat", "build_shelter", "eat_food", "move_to"}.includes?(lt) &&
+           rec.starts_with?("#{lt} ")
+          if !stage_rec.starts_with?("#{lt} ")
+            rec = stage_rec
+          else
+            rec = in_nether ? "nether_travel {\"direction\": \"#{cur_dir}\", \"distance\": 64, \"mode\": \"tunnel\"}" : "explore {\"distance\": 32}"
+          end
+        end
+
+        {rec, fb}
+      end
+
       private def self.s0_recommended(
         inv : Hash(String, Int32),
         has_table : Bool,
         has_furnace : Bool,
         has_stone_pick : Bool,
         has_sword : Bool,
-        food_count : Int32,
-        flags : Flags,
       ) : String
         logs = Skills::InventoryMgr.total_logs(inv)
         planks = Skills::InventoryMgr.total_planks(inv)
@@ -278,14 +400,6 @@ module RosegoldDragon
           "craft_item {\"item\": \"stone_sword\"}"
         elsif !has_furnace
           "craft_item {\"item\": \"furnace\"}"
-        elsif food_count < 8
-          if flags.nearby_berries
-            "gather_blocks {\"name\": \"sweet_berry_bush\", \"count\": #{Math.max(2, 8 - food_count)}}"
-          elsif flags.nearby_passive_food && !flags.last_hunt_failed
-            "hunt_mobs {\"mob_type\": \"food\", \"count\": 4}"
-          else
-            "explore {\"distance\": 32}"
-          end
         else
           "build_shelter {}"
         end

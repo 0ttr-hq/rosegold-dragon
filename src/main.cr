@@ -54,6 +54,9 @@ module RosegoldDragon
   class Runner
     @m1_completed_time_of_day : Int64? = nil
     @episode_deadline : Time::Instant? = nil
+    @death_at : Time::Instant? = nil
+    @last_tool_name : String? = nil
+    @current_stage : Brain::ProgressM2::Stage? = nil
 
     def initialize(@config : Config)
       @trace = Telemetry::Trace.new(@config.trace_dir)
@@ -67,6 +70,10 @@ module RosegoldDragon
       @last_hunt_failed = false
       @memory = Brain::Memory.new
       @deaths = 0
+      @death_recovery_attempts = 0
+      @last_tool_noop = false
+      @turns_in_stage = 0
+      @recent_tool_failures = 0
       @entered_nether = false
       @portal_lit = false
       @gravel_broken = 0
@@ -110,6 +117,10 @@ module RosegoldDragon
       bot.on(Rosegold::Event::Tick) { @tick_counter += 1 }
       bot.on(Rosegold::Event::Died) do |_event|
         @deaths += 1
+        @placed_crafting_table = false
+        @placed_furnace = false
+        @death_at = Time.instant
+        @death_recovery_attempts = 0
         loc = bot.location.block
         @memory.set("death", bot.world.name, loc.x, loc.y, loc.z)
       end
@@ -168,6 +179,12 @@ module RosegoldDragon
 
           if milestone_norm == "M2"
             eval_m2 = evaluate_m2(bot)
+            if @current_stage == eval_m2.stage
+              @turns_in_stage += 1
+            else
+              @current_stage = eval_m2.stage
+              @turns_in_stage = 0
+            end
             snapshot = Brain::SnapshotBuilder.from_bot_m2(
               bot,
               tick: @tick_counter,
@@ -237,6 +254,16 @@ module RosegoldDragon
 
           exec = execute_tool(bot, tool_call)
           refresh_world_flags(bot, milestone_norm)
+
+          if milestone_norm == "M2"
+            @last_tool_name = tool_call.tool
+            @last_tool_noop = tool_result_noop?(tool_call.tool, exec)
+            if exec.ok
+              @recent_tool_failures = 0
+            else
+              @recent_tool_failures += 1
+            end
+          end
 
           last_action = "#{tool_call.tool}: #{exec.summary}"
           stuck = !exec.ok
@@ -340,14 +367,22 @@ module RosegoldDragon
       feet = Nav::BlockPos.new(feet_vec.x, feet_vec.y, feet_vec.z)
       @in_shelter = Skills::Build.enclosed_shelter?(Nav::RosegoldWorldView.new(bot), feet)
 
-      if bot.inventory.count("crafting_table") > 0 || !bot.find_block("crafting_table", radius: 24).nil?
-        @placed_crafting_table = true
-      end
-      if bot.inventory.count("furnace") > 0 || !bot.find_block("furnace", radius: 24).nil?
-        @placed_furnace = true
+      if milestone != "M2"
+        if bot.inventory.count("crafting_table") > 0 || !bot.find_block("crafting_table", radius: 24).nil?
+          @placed_crafting_table = true
+        end
+        if bot.inventory.count("furnace") > 0 || !bot.find_block("furnace", radius: 24).nil?
+          @placed_furnace = true
+        end
       end
 
       return unless milestone == "M2"
+
+      if @memory.has?("death")
+        if @death_recovery_attempts >= 2 || @death_at.nil? || (Time.instant - @death_at.not_nil!) >= 240.seconds
+          @memory.delete("death")
+        end
+      end
 
       dim = bot.world.name.lchop("minecraft:")
       if dim == "the_nether"
@@ -380,10 +415,42 @@ module RosegoldDragon
       inv = Skills::InventoryMgr.snapshot_inventory(bot)
       nearby_passive = bot.connected? ? !bot.nearest_entity(max_distance: 64.0) { |e| Skills::Combat.matches_mob_type?(e.type, "food") }.nil? : false
       nearby_berries = bot.connected? ? !bot.find_block("sweet_berry_bush", radius: 32).nil? : false
+      nearby_table = bot.connected? ? !bot.find_block("crafting_table", radius: 24).nil? : false
+      nearby_furnace = bot.connected? ? !bot.find_block("furnace", radius: 24).nil? : false
+
+      nearest_threat_dist : Float64? = nil
+      if bot.connected?
+        loc = bot.location
+        bot.entities.each do |ent|
+          etype = ent.type
+          next unless etype
+          clean = etype.lchop("minecraft:").downcase
+          next unless Brain::SnapshotBuilder::THREAT_ENTITY_TYPES.includes?(clean)
+          dist = (ent.position - loc).length
+          if nearest_threat_dist.nil? || dist < nearest_threat_dist
+            nearest_threat_dist = dist
+          end
+        end
+      end
+
+      death_age_seconds : Int32? = nil
+      death_distance : Float64? = nil
+      if (death_wp = @memory.get("death")) && death_wp.dimension == bot.world.name.lchop("minecraft:")
+        if da = @death_at
+          death_age_seconds = (Time.instant - da).total_seconds.to_i32
+        end
+        loc = bot.location
+        dx = death_wp.x + 0.5 - loc.x
+        dy = death_wp.y - loc.y
+        dz = death_wp.z + 0.5 - loc.z
+        death_distance = Math.sqrt(dx * dx + dy * dy + dz * dz)
+      end
+
+      tod = Brain::SnapshotBuilder.compute_time_of_day(bot.world.name, bot.world.time_of_day, @tick_counter)
 
       flags = Brain::ProgressM2::Flags.new(
-        placed_crafting_table: @placed_crafting_table,
-        placed_furnace: @placed_furnace,
+        nearby_crafting_table: nearby_table,
+        nearby_furnace: nearby_furnace,
         portal_lit: @portal_lit,
         entered_nether: @entered_nether,
         gravel_broken: @gravel_broken,
@@ -396,9 +463,35 @@ module RosegoldDragon
         nearby_berries: nearby_berries,
         last_hunt_failed: @last_hunt_failed,
         offhand_shield: Skills::Shield.has_equipped?(bot),
+        health: bot.health.to_f64,
+        food_bar: bot.food.to_i32,
+        time_of_day: tod,
+        in_shelter: @in_shelter,
+        nearest_threat_dist: nearest_threat_dist,
+        turns_in_stage: @turns_in_stage,
+        recent_tool_failures: @recent_tool_failures,
+        last_tool: @last_tool_name,
+        last_tool_noop: @last_tool_noop,
+        death_age_seconds: death_age_seconds,
+        death_distance: death_distance,
+        death_recovery_attempts: @death_recovery_attempts,
       )
 
       Brain::ProgressM2.evaluate(inv, bot.world.name, @memory, flags)
+    end
+
+    private def tool_result_noop?(tool : String, exec : ToolExecution) : Bool
+      return true if exec.summary.includes?("Already in cover")
+      return true if exec.summary.includes?("Already inside an enclosed shelter")
+      return true if exec.summary.includes?("Moved 0.0m")
+      if tool == "eat_food"
+        fb = exec.details["food_before"]?.try(&.as_i)
+        fa = exec.details["food_after"]?.try(&.as_i)
+        hb = exec.details["health_before"]?.try(&.as_f?)
+        ha = exec.details["health_after"]?.try(&.as_f?)
+        return true if fb && fa && fb == fa && hb && ha && (hb - ha).abs < 0.01
+      end
+      false
     end
 
     private def current_goal(bot : Rosegold::Bot, milestone : String) : String
@@ -533,12 +626,37 @@ module RosegoldDragon
     end
 
     private def execute_tool(bot : Rosegold::Bot, call : Brain::ToolCall) : ToolExecution
+      is_m2 = @config.milestone.strip.upcase == "M2"
       case call.tool
       when "move_to"
         x = call.args["x"].as_f
         y = call.args["y"].as_f
         z = call.args["z"].as_f
-        execute_move_to(bot, x, y, z)
+        exec = execute_move_to(bot, x, y, z)
+        if is_m2 && (death_wp = @memory.get("death")) && death_wp.dimension == bot.world.name.lchop("minecraft:")
+          dist_to_death = Math.sqrt((x - death_wp.x)**2 + (y - death_wp.y)**2 + (z - death_wp.z)**2)
+          if dist_to_death <= 4.0
+            @death_recovery_attempts += 1
+            if exec.ok && bot.connected? && !bot.dead?
+              10.times do
+                break unless bot.connected? && !bot.dead?
+                if item_ent = bot.nearest_entity(max_distance: 5.0) { |e| e.type == "item" }
+                  begin
+                    bot.move_to(item_ent.position.with_y(bot.location.y), stuck_timeout_ticks: 15)
+                  rescue Rosegold::Physics::MovementStuck
+                    bot.wait_tick
+                  end
+                else
+                  bot.wait_tick
+                end
+              end
+            end
+            if exec.ok || @death_recovery_attempts >= 2
+              @memory.delete("death")
+            end
+          end
+        end
+        exec
       when "gather_blocks"
         name = call.args["name"].as_s
         count = call.args["count"].as_i
@@ -555,8 +673,8 @@ module RosegoldDragon
       when "craft_item"
         item = call.args["item"].as_s
         count = call.args["count"]?.try(&.as_i) || 1
-        exec = Skills::Craft.run(bot, item, count, @trace)
-        if exec.ok
+        exec = Skills::Craft.run(bot, item, count, @trace, pickup_station: is_m2)
+        if exec.ok && !is_m2
           crafted_name = exec.details["item"]?.try(&.as_s) || item
           @placed_crafting_table = true if crafted_name == "crafting_table" || exec.details["placed_table"]?.try(&.as_bool?) == true
           @placed_furnace = true if crafted_name == "furnace"
@@ -566,8 +684,8 @@ module RosegoldDragon
         input = call.args["input"].as_s
         count = call.args["count"]?.try(&.as_i) || 1
         fuel = call.args["fuel"]?.try(&.as_s) || "auto"
-        exec = Skills::Smelt.run(bot, input, count, fuel, @trace)
-        @placed_furnace = true if exec.ok || exec.details["placed_furnace"]?.try(&.as_bool?) == true
+        exec = Skills::Smelt.run(bot, input, count, fuel, @trace, pickup_station: is_m2)
+        @placed_furnace = true if !is_m2 && (exec.ok || exec.details["placed_furnace"]?.try(&.as_bool?) == true)
         exec
       when "hunt_mobs"
         mob_type = call.args["mob_type"]?.try(&.as_s) || "food"
