@@ -1,5 +1,14 @@
 # Progress Log
 
+## 2026-12-26: Milestone 2 (Nether Progression) implemented offline
+
+- Added per-milestone planner `ToolSpec` table, compact M2 system prompt (under 700 estimated tokens), 7 validated M2 tools (`mine_ore`, `collect_fluid`, `build_portal`, `enter_portal`, `nether_travel`, `fight_blazes`, `retreat`), and fixed duplicate `recent_outcomes` in `Planner#decide`.
+- Added waypoint memory (`src/brain/memory.cr`, 6-entry cap), pure stage ladder (`src/brain/progress_m2.cr`, S0 to S7), and M2 phase-view snapshots (`phase`, `progress`, `memory`, `threats`/`others`, filtered inventory + `other_stacks`, non-overworld `time_of_day`).
+- Extended `src/nav/hazards.cr` with a Nether profile, `src/nav/world_view.cr` with passable `nether_portal`, `src/nav/astar.cr` and `src/nav/executor.cr` with profile cost hooks and cobblestone sneak-bridging, and `src/skills/safety.cr` with Nether reflexes.
+- Implemented M2 skills (`shield.cr`, `fluids.cr`, `mining.cr`, `portal.cr`, `nether.cr`, `blaze.cr`), extended `craft_smelt.cr` with `flint_and_steel` and `shield` recipes plus raw iron smelting wait-loop fix, and wired `--milestone M2` (default 400 turns, `--max-minutes` default 90) into `src/main.cr`.
+- Added Crystal grader (`src/eval/grade.cr`, target `rosegold-dragon-grade`) and parallel-capable 5-seed benchmark script (`scripts/run-m2-benchmark.sh`).
+- Offline specs, build, and formatting pass. Live Minecraft 26.1 and live LLM M2 benchmarking have not been run yet.
+
 ## 2026-12-24: Relaunch on vanservium
 
 **Infrastructure verified and running:**

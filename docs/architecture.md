@@ -78,20 +78,41 @@ The planner expects a single JSON object matching:
 {"tool": "gather_blocks", "args": {"name": "oak_log", "count": 4}, "reason": "Collect initial wood"}
 ```
 
-`Planner.parse_tool_call` accepts raw JSON, markdown-fenced `json` blocks, and OpenAI `tool_calls` envelopes. It enforces:
+`rosegold-dragon` uses a per-milestone `ToolSpec` table in `src/brain/planner.cr`. M0 and M1 keep the original prompt text and 10 tools (`move_to`, `gather_blocks`, `craft_item`, `smelt_item`, `hunt_mobs`, `eat_food`, `build_shelter`, `explore`, `wait_or_unstuck`, `done`). M2 builds a compact system prompt (under 700 estimated tokens) covering those 10 tools plus 7 Nether progression tools:
 
-- Allowlisted tool names (`move_to`, `gather_blocks`, `wait_or_unstuck`, `done`)
-- Finite numeric coordinates (`x`, `y`, `z`) for `move_to`
-- Non-empty string `name`, integer `count` in `1..64`, and optional integer `max_radius` in `1..64` (default `48`) for `gather_blocks`
-- Optional integer `ticks` in `1..200` (default `20`) for `wait_or_unstuck`
+- `mine_ore` (`{"ore": "iron"|"coal"|"gold"|"diamond", "count": 1..32}`)
+- `collect_fluid` (`{"fluid": "water"|"lava"}`)
+- `build_portal` (`{"method": "auto"|"cast"|"mine"|"repair"}`)
+- `enter_portal` (`{}`)
+- `nether_travel` (`{"direction": "north"|"south"|"east"|"west", "distance": 16..128, "mode": "tunnel"|"surface"}`)
+- `fight_blazes` (`{"count": 1..12, "max_time_s": 30..300}`)
+- `retreat` (`{"to": "cover"|"portal"|"fortress"}`)
+
+`Planner.parse_tool_call` accepts raw JSON, markdown-fenced `json` blocks, and OpenAI `tool_calls` envelopes. It validates tool allowlists per milestone, numeric bounds, enums, and rejects unknown arguments on M2 tools. `Planner#decide` sends `recent_outcomes` once, inside the bounded snapshot.
 
 If parsing or validation fails, `Planner#decide` sends the exact error message back to the model and retries up to 2 times before logging a turn error.
+
+### 3.1 M2 Phase View, Waypoint Memory, and Goal Ladder
+
+In M2, `ProgressM2.evaluate` (`src/brain/progress_m2.cr`) maps inventory, dimension, waypoint memory (`src/brain/memory.cr`, capped at 6 named waypoints), and runtime flags to a stage (`S0` to `S7`), a compact `progress` map (at most 12 keys), a recommended next tool call, and a fallback.
+
+`SnapshotBuilder.from_bot_m2` populates optional JSON fields that are omitted from M0 and M1 snapshots:
+
+- `phase`: stage identifier (for example `m2.s3_portal`)
+- `progress`: flat stage flags and counters
+- `memory`: saved waypoints (`home_portal`, `nether_portal`, `fortress`, `spawner`, `lava_pool`, `death`, `bastion`)
+- `threats`: nearest 8 hostile entities with full coordinates
+- `others`: count per non-threat entity type without coordinates
+- `other_stacks`: count of omitted inventory stacks outside the phase-relevant filter
+
+`StateSnapshot#bounded(2000)` trims in order: `others` (and far `nearby_entities` for M0/M1), far `nearby_blocks`, far `threats`, oldest `recent_outcomes`, smallest `inventory` stacks, and verbose `last_action`. It never trims `phase`, `progress`, `memory`, vitals, coordinates, dimension, or `goal`. Outside `minecraft:overworld`, `time_of_day` is reported as `0`.
 
 ### 4. Safety Reflex Layer
 
 M0 establishes the planner-executor loop in peaceful or lightly contested daytime wood gathering. Starting in M1, a deterministic tick-level reflex layer sits between `Rosegold::Bot` events and active tool execution so urgent survival reactions never wait on LLM latency:
 
 - **Environmental hazards:** Halt movement before stepping into lava, fire, or deep drops; swim upward when submerged.
+- **Nether hazard profile and reflexes:** `Nav::Hazards.profile("the_nether")` doubles cost on `soul_sand`/`soul_soil`, triples cost adjacent to drops deeper than 3 blocks, raises lava/fire/magma penalties, and treats `nether_portal` as passable. When in the Nether, `Safety.check_and_react` adds reflexes for closing fireballs (perpendicular sidestep), ghasts in open terrain (cover tunnel and wait), hoglins/piglin brutes within 8 blocks (pillar up 3 with cobblestone), and wither skeletons within 6 blocks (retreat down a 1x2 tunnel).
 - **Health and hunger:** Trigger eating when hunger drops below threshold and food is available; disengage from lethal melee damage.
 - **Interrupt handoff:** Abort the active tool cleanly, record an `ActionOutcome` describing the reflex event, and return control to the planner immediately.
 
@@ -118,7 +139,7 @@ Every run writes newline-delimited JSON records to `<trace_dir>/trace.jsonl`, fl
 | `error` | On planner or runtime failure | `turn`, `phase`, `message` |
 | `run_end` | Before clean disconnect | `reason`, `turns`, `m0_complete`, `move_to_succeeded`, `oak_log_count` |
 
-`harness/grade.py` reads `trace.jsonl` (and optional copied Minecraft advancement files) to produce a deterministic `score.json` scorecard.
+`harness/grade.py` reads `trace.jsonl` (and optional copied Minecraft advancement files) to produce a deterministic `score.json` scorecard for M0 and M1. For M2, the Crystal binary `rosegold-dragon-grade` (`src/eval/grade.cr`) reads `trace.jsonl` and writes the same `passed`, `milestone`, `checks`, `metrics` JSON shape, tracking highest stage reached, first tick per stage, `max_blaze_rods`, `deaths`, `ladder_followed`, and requiring every snapshot to stay at or under 2,000 estimated tokens.
 
 ## Local LLM Latency and VRAM Profile
 
