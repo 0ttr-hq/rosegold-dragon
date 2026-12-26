@@ -31,6 +31,10 @@ describe "M2 Planner prompt, tool validation, and single recent_outcomes" do
     c1.args["ore"].as_s.should eq("iron")
     c1.args["count"].as_i.should eq(7)
 
+    c1b = RosegoldDragon::Brain::Planner.parse_tool_call(%({"tool": "mine_ore", "args": {"ore": "lava_search", "count": 1}}), milestone: "M2")
+    c1b.args["ore"].as_s.should eq("lava_search")
+    c1b.args["count"].as_i.should eq(1)
+
     c2 = RosegoldDragon::Brain::Planner.parse_tool_call(%({"tool": "collect_fluid", "args": {"fluid": "lava"}}), milestone: "M2")
     c2.args["fluid"].as_s.should eq("lava")
 

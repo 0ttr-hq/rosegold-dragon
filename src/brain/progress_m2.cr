@@ -81,6 +81,7 @@ module RosegoldDragon
         property death_waypoint_hazardous : Bool
         property passed_s0 : Bool
         property explore_direction : String
+        property lava_search_turns : Int32
 
         def initialize(
           @nearby_crafting_table : Bool = false,
@@ -114,6 +115,7 @@ module RosegoldDragon
           @death_waypoint_hazardous : Bool = false,
           @passed_s0 : Bool = false,
           @explore_direction : String = "east",
+          @lava_search_turns : Int32 = 0,
         )
         end
       end
@@ -208,6 +210,7 @@ module RosegoldDragon
 
         exp_dir = CARDINALS.includes?(flags.explore_direction) ? flags.explore_direction : "east"
         exp_step = "explore {\"distance\": 32, \"direction\": \"#{exp_dir}\"}"
+        is_night = night_overworld?(dim, flags.time_of_day)
 
         stage, stage_rec, stage_fb, complete_m2 =
           if been_to_nether && blaze_rods >= 6
@@ -251,12 +254,8 @@ module RosegoldDragon
                  end
             {Stage::S4Enter, rec, fb, false}
           elsif s2_done && has_sword
-            fb = if flags.nearby_obsidian
-                   "build_portal {\"method\": \"repair\"}"
-                 else
-                   exp_step
-                 end
-            {Stage::S3Portal, "build_portal {\"method\": \"auto\"}", fb, false}
+            rec, fb = s3_recommendation(flags, memory, obsidian, exp_dir, is_night)
+            {Stage::S3Portal, rec, fb, false}
           elsif !s0_done
             rec = s0_recommended(inventory, has_table, has_furnace, has_stone_or_better_pick, has_sword)
             {Stage::S0BaseKit, rec, exp_step, false}
@@ -280,12 +279,8 @@ module RosegoldDragon
             rec = s2_recommended(inventory, has_iron_pick, has_bucket, has_flint_and_steel, has_shield, iron_ingots, flint, cobble, needs_table_wood: !has_table_present)
             {Stage::S2Kit, rec, exp_step, false}
           else
-            fb = if flags.nearby_obsidian
-                   "build_portal {\"method\": \"repair\"}"
-                 else
-                   exp_step
-                 end
-            {Stage::S3Portal, "build_portal {\"method\": \"auto\"}", fb, false}
+            rec, fb = s3_recommendation(flags, memory, obsidian, exp_dir, is_night)
+            {Stage::S3Portal, rec, fb, false}
           end
 
         has_pickaxe = has_stone_or_better_pick || inv_count(inventory, "wooden_pickaxe") > 0
@@ -311,9 +306,9 @@ module RosegoldDragon
           exp_step: exp_step,
         )
 
-        is_night = night_overworld?(dim, flags.time_of_day)
         if flags.consecutive_same_rec >= 6 && !(is_night && flags.in_shelter && recommended.starts_with?("wait_or_unstuck "))
           recommended, fallback = apply_stagnation_switch(
+            stage: stage,
             recommended: recommended,
             stage_fb: fallback,
             in_nether: in_nether,
@@ -325,6 +320,7 @@ module RosegoldDragon
             raw_iron: raw_iron,
             exp_dir: exp_dir,
             next_dir: next_dir,
+            lava_search_turns: flags.lava_search_turns,
           )
         end
 
@@ -369,8 +365,50 @@ module RosegoldDragon
         inv.fetch(item, 0) + inv.fetch("minecraft:#{item}", 0)
       end
 
+      def self.s3_can_build_portal?(flags : Flags, memory : Memory, obsidian : Int32) : Bool
+        flags.nearby_lava || memory.has?("lava_pool") || flags.nearby_obsidian || obsidian >= 10
+      end
+
+      def self.s3_lava_search_step(
+        lava_search_turns : Int32,
+        exp_dir : String,
+        is_night : Bool,
+        in_shelter : Bool = false,
+      ) : {String, String}
+        if is_night || ((lava_search_turns + 1) % 3 == 0)
+          fb = if is_night
+                 in_shelter ? "wait_or_unstuck {\"ticks\": 200}" : "build_shelter {}"
+               else
+                 "explore {\"distance\": 64, \"direction\": \"#{exp_dir}\"}"
+               end
+          {"mine_ore {\"ore\": \"lava_search\", \"count\": 1}", fb}
+        else
+          {"explore {\"distance\": 64, \"direction\": \"#{exp_dir}\"}", "mine_ore {\"ore\": \"lava_search\", \"count\": 1}"}
+        end
+      end
+
+      private def self.s3_recommendation(
+        flags : Flags,
+        memory : Memory,
+        obsidian : Int32,
+        exp_dir : String,
+        is_night : Bool,
+      ) : {String, String}
+        if s3_can_build_portal?(flags, memory, obsidian)
+          fb = if flags.nearby_obsidian
+                 "build_portal {\"method\": \"repair\"}"
+               else
+                 "explore {\"distance\": 64, \"direction\": \"#{exp_dir}\"}"
+               end
+          {"build_portal {\"method\": \"auto\"}", fb}
+        else
+          s3_lava_search_step(flags.lava_search_turns, exp_dir, is_night, flags.in_shelter)
+        end
+      end
+
       private def self.apply_stagnation_switch(
         *,
+        stage : Stage,
         recommended : String,
         stage_fb : String,
         in_nether : Bool,
@@ -382,9 +420,23 @@ module RosegoldDragon
         raw_iron : Int32,
         exp_dir : String,
         next_dir : String,
+        lava_search_turns : Int32 = 0,
       ) : {String, String}
         if in_nether
           return {"nether_travel {\"direction\": \"#{next_dir}\", \"distance\": 64, \"mode\": \"tunnel\"}", stage_fb}
+        end
+
+        if stage == Stage::S3Portal
+          next_explore_dir = CARDINALS[((CARDINALS.index(exp_dir) || 0) + 1) % 4]
+          if is_night
+            return s3_lava_search_step(lava_search_turns, next_explore_dir, true, in_shelter)
+          elsif recommended.starts_with?("explore ")
+            return {"mine_ore {\"ore\": \"lava_search\", \"count\": 1}", "explore {\"distance\": 64, \"direction\": \"#{next_explore_dir}\"}"}
+          elsif recommended.starts_with?("mine_ore ")
+            return {"explore {\"distance\": 64, \"direction\": \"#{next_explore_dir}\"}", "mine_ore {\"ore\": \"lava_search\", \"count\": 1}"}
+          else
+            return s3_lava_search_step(lava_search_turns, next_explore_dir, false, in_shelter)
+          end
         end
 
         if is_night
@@ -505,6 +557,10 @@ module RosegoldDragon
       ) : {String, String}
         if stage == Stage::S1Iron && raw_iron < iron_deficit && has_stone_or_better_pick
           {"mine_ore {\"ore\": \"iron\", \"count\": #{iron_deficit - raw_iron}}", "build_shelter {}"}
+        elsif stage == Stage::S3Portal &&
+              stage_rec.starts_with?("mine_ore {\"ore\": \"lava_search\"") &&
+              has_stone_or_better_pick
+          {stage_rec, in_shelter ? "wait_or_unstuck {\"ticks\": 200}" : "build_shelter {}"}
         elsif (stage == Stage::S0BaseKit || stage == Stage::S2Kit) &&
               stage_rec.starts_with?("gather_blocks {\"name\": \"cobblestone\"") &&
               has_pickaxe

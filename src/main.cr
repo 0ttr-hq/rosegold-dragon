@@ -90,6 +90,7 @@ module RosegoldDragon
       @nearby_obsidian = false
       @nearby_lava = false
       @nearby_gravel = false
+      @lava_search_turns = 0
       @on_fire = false
     end
 
@@ -293,6 +294,15 @@ module RosegoldDragon
             end
 
             if em = eval_m2
+              if em.stage == Brain::ProgressM2::Stage::S3Portal
+                if tool_call.tool == "explore" ||
+                   (tool_call.tool == "mine_ore" && tool_call.args["ore"]?.try(&.as_s?) == "lava_search")
+                  @lava_search_turns += 1
+                end
+              else
+                @lava_search_turns = 0
+              end
+
               progress_json = em.progress.to_json
               rec_tool = em.recommended.split(' ', 2).first?
               if @stagnant_rec_count >= 6 && tool_call.tool == rec_tool
@@ -536,6 +546,7 @@ module RosegoldDragon
         death_waypoint_hazardous: death_waypoint_hazardous,
         passed_s0: @passed_s0,
         explore_direction: Brain::ExploreSpiral.step_at(@explore_step).direction,
+        lava_search_turns: @lava_search_turns,
       )
 
       Brain::ProgressM2.evaluate(inv, bot.world.name, @memory, flags)

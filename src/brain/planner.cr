@@ -55,7 +55,7 @@ module RosegoldDragon
         ToolSpec.new("explore", %({"distance":4..64,"direction":n|s|e|w|random}), "Explore outward in the overworld.", M0_M1_M2),
         ToolSpec.new("wait_or_unstuck", %({"ticks":1..200}), "Nudge sideways and wait.", M0_M1_M2),
         ToolSpec.new("done", %({}), "End run once goal is met.", M0_M1_M2),
-        ToolSpec.new("mine_ore", %({"ore":"iron"|"coal"|"gold"|"diamond","count":1..32}), "Branch-mine ore safely.", M2_ONLY),
+        ToolSpec.new("mine_ore", %({"ore":"iron"|"coal"|"gold"|"diamond"|"lava_search","count":1..32}), "Branch-mine ore safely, or dig down for lava_search.", M2_ONLY),
         ToolSpec.new("collect_fluid", %({"fluid":"water"|"lava"}), "Fill a bucket from a source.", M2_ONLY),
         ToolSpec.new("build_portal", %({"method":"auto"|"cast"|"mine"|"repair"}), "Build and light a portal.", M2_ONLY),
         ToolSpec.new("enter_portal", %({}), "Enter portal into the Nether.", M2_ONLY),
@@ -91,7 +91,7 @@ module RosegoldDragon
 
       VALID_DIRECTIONS      = Set{"north", "south", "east", "west", "random"}
       VALID_CARDINALS       = Set{"north", "south", "east", "west"}
-      VALID_ORES            = Set{"iron", "coal", "gold", "diamond"}
+      VALID_ORES            = Set{"iron", "coal", "gold", "diamond", "lava_search"}
       VALID_FLUIDS          = Set{"water", "lava"}
       VALID_PORTAL_METHODS  = Set{"auto", "cast", "mine", "repair"}
       VALID_NETHER_MODES    = Set{"tunnel", "surface"}

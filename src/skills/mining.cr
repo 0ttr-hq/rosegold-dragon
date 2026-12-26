@@ -39,6 +39,8 @@ module RosegoldDragon
           dim == "the_nether" ? ["nether_gold_ore"] : ["gold_ore", "deepslate_gold_ore"]
         when "diamond"
           ["diamond_ore", "deepslate_diamond_ore"]
+        when "lava_search"
+          [] of String
         else
           ["#{clean}_ore"]
         end
@@ -48,11 +50,12 @@ module RosegoldDragon
         clean = ore.lchop("minecraft:").downcase
         dim = dimension.lchop("minecraft:")
         case clean
-        when "iron"    then "raw_iron"
-        when "coal"    then "coal"
-        when "gold"    then dim == "the_nether" ? "gold_nugget" : "raw_gold"
-        when "diamond" then "diamond"
-        else                clean
+        when "iron"        then "raw_iron"
+        when "coal"        then "coal"
+        when "gold"        then dim == "the_nether" ? "gold_nugget" : "raw_gold"
+        when "diamond"     then "diamond"
+        when "lava_search" then "lava_pool"
+        else                    clean
         end
       end
 
@@ -60,11 +63,12 @@ module RosegoldDragon
         clean = ore.lchop("minecraft:").downcase
         dim = dimension.lchop("minecraft:")
         case clean
-        when "iron"    then 16
-        when "diamond" then -54
-        when "gold"    then dim == "the_nether" ? 64 : -16
-        when "coal"    then current_y >= 60 ? current_y : 96
-        else                16
+        when "iron"        then 16
+        when "diamond"     then -54
+        when "gold"        then dim == "the_nether" ? 64 : -16
+        when "coal"        then current_y >= 60 ? current_y : 96
+        when "lava_search" then -50
+        else                    16
         end
       end
 
@@ -150,6 +154,7 @@ module RosegoldDragon
           stay_underground : Bool = false,
         ) : ToolExecution
           clean_ore = ore.lchop("minecraft:").downcase
+          is_lava_search = clean_ore == "lava_search"
           dim = bot.world.name
           inv_start = InventoryMgr.snapshot_inventory(bot)
           unless has_required_pickaxe?(clean_ore, inv_start)
@@ -158,14 +163,16 @@ module RosegoldDragon
             })
           end
 
+          effective_memory = memory || Brain::Memory.new
           blocks = ore_blocks(clean_ore, dim)
           item_key = drop_item(clean_ore, dim)
-          inv_before = bot.inventory.count(item_key)
+          inv_before = is_lava_search ? 0 : bot.inventory.count(item_key)
           target_total = inv_before + count
           entry_vec = bot.location.block
           entry_pos = Nav::BlockPos.new(entry_vec.x, entry_vec.y, entry_vec.z)
           goal_y = target_y(clean_ore, entry_pos.y, dim)
-          deadline = Time.instant + max_time_s.seconds
+          budget_s = is_lava_search ? Math.min(max_time_s, 180) : max_time_s
+          deadline = Time.instant + budget_s.seconds
           world = Nav::RosegoldWorldView.new(bot)
 
           blocks_dug = 0
@@ -179,7 +186,20 @@ module RosegoldDragon
           last_dry_pos = entry_pos
           flooded = false
 
-          while bot.connected? && !bot.dead? && bot.inventory.count(item_key) < target_total && Time.instant < deadline
+          if is_lava_search
+            record_nearby_lava(bot, effective_memory, radius: 24)
+            if wp = effective_memory.get("lava_pool")
+              return lava_search_found_result(wp, blocks_dug, torches_placed, lava_plugged, water_plugged, bot.location.block.y)
+            end
+          end
+
+          while bot.connected? && !bot.dead? && Time.instant < deadline
+            if is_lava_search
+              break if effective_memory.has?("lava_pool")
+            else
+              break if bot.inventory.count(item_key) >= target_total
+            end
+
             if bot_in_water?(bot, world)
               flooded = true
               recover_from_flood(bot, world, last_dry_pos, trace)
@@ -197,27 +217,30 @@ module RosegoldDragon
               break
             end
 
-            record_nearby_lava(bot, memory)
+            record_nearby_lava(bot, effective_memory, radius: 24)
+            break if is_lava_search && effective_memory.has?("lava_pool")
 
-            # 1. Always mine visible ore first.
-            visible = find_ores(bot, blocks, radius: 24)
-            unless visible.empty?
-              target_snap = visible.first
-              if mine_ore_block(bot, world, target_snap.position, target_snap.name, item_key, target_total, trace)
-                blocks_dug += 1
-                torches_placed += maybe_place_torch(bot, blocks_dug)
-                if bot_in_water?(bot, world)
-                  flooded = true
-                  recover_from_flood(bot, world, last_dry_pos, trace)
-                  break
-                end
-                next
-              else
-                plugged_kind = try_plug_adjacent_hazard(bot, world, target_snap.position)
-                if plugged_kind == :lava
-                  lava_plugged += 1
-                elsif plugged_kind == :water
-                  water_plugged += 1
+            # 1. Always mine visible ore first (skipped for lava_search).
+            unless is_lava_search
+              visible = find_ores(bot, blocks, radius: 24)
+              unless visible.empty?
+                target_snap = visible.first
+                if mine_ore_block(bot, world, target_snap.position, target_snap.name, item_key, target_total, trace)
+                  blocks_dug += 1
+                  torches_placed += maybe_place_torch(bot, blocks_dug)
+                  if bot_in_water?(bot, world)
+                    flooded = true
+                    recover_from_flood(bot, world, last_dry_pos, trace)
+                    break
+                  end
+                  next
+                else
+                  plugged_kind = try_plug_adjacent_hazard(bot, world, target_snap.position)
+                  if plugged_kind == :lava
+                    lava_plugged += 1
+                  elsif plugged_kind == :water
+                    water_plugged += 1
+                  end
                 end
               end
             end
@@ -239,6 +262,7 @@ module RosegoldDragon
                       water_plugged += 1 if plug_hazard(bot, peek)
                     else
                       lava_plugged += 1 if plug_hazard(bot, peek)
+                      record_nearby_lava(bot, effective_memory, radius: 24) if is_lava_search
                     end
                     dir_idx += 1
                     dug_ok = false
@@ -247,6 +271,13 @@ module RosegoldDragon
                   if mine_single_confirmed(bot, c)
                     blocks_dug += 1
                     torches_placed += maybe_place_torch(bot, blocks_dug)
+                    if is_lava_search && blocks_dug % 4 == 0
+                      record_nearby_lava(bot, effective_memory, radius: 24)
+                      if effective_memory.has?("lava_pool")
+                        dug_ok = false
+                        break
+                      end
+                    end
                     if bot_in_water?(bot, world)
                       flooded = true
                       recover_from_flood(bot, world, last_dry_pos, trace)
@@ -258,7 +289,7 @@ module RosegoldDragon
                     break
                   end
                 end
-                break if flooded
+                break if flooded || (is_lava_search && effective_memory.has?("lava_pool"))
                 if dug_ok
                   step_dest = feet.plus(dx, -1, dz)
                   begin
@@ -312,6 +343,7 @@ module RosegoldDragon
                 water_plugged += 1 if plug_hazard(bot, bad_peek)
               else
                 lava_plugged += 1 if plug_hazard(bot, bad_peek)
+                record_nearby_lava(bot, effective_memory, radius: 24) if is_lava_search
               end
               dir_idx += 1
               next
@@ -323,6 +355,13 @@ module RosegoldDragon
               if mine_single_confirmed(bot, c)
                 blocks_dug += 1
                 torches_placed += maybe_place_torch(bot, blocks_dug)
+                if is_lava_search && blocks_dug % 4 == 0
+                  record_nearby_lava(bot, effective_memory, radius: 24)
+                  if effective_memory.has?("lava_pool")
+                    dug_step = false
+                    break
+                  end
+                end
                 if bot_in_water?(bot, world)
                   flooded = true
                   recover_from_flood(bot, world, last_dry_pos, trace)
@@ -334,7 +373,7 @@ module RosegoldDragon
                 break
               end
             end
-            break if flooded
+            break if flooded || (is_lava_search && effective_memory.has?("lava_pool"))
             break unless dug_step
 
             begin
@@ -351,7 +390,7 @@ module RosegoldDragon
             end
 
             tunnel_steps += 1
-            if tunnel_steps % 3 == 0
+            if !is_lava_search && tunnel_steps % 3 == 0
               # Side check for adjacent ore blocks in the wall.
               side_ores = find_ores(bot, blocks, radius: 5)
               side_ores.each do |snap|
@@ -367,6 +406,35 @@ module RosegoldDragon
               end
               break if flooded
             end
+          end
+
+          if is_lava_search
+            record_nearby_lava(bot, effective_memory, radius: 24) if bot.connected? && !bot.dead?
+            if wp = effective_memory.get("lava_pool")
+              return lava_search_found_result(wp, blocks_dug, torches_placed, lava_plugged, water_plugged, bot.location.block.y)
+            end
+
+            returned = false
+            if bot.connected? && !bot.dead? && !stay_underground && !flooded
+              opts = Nav::PathOptions.new(allow_dig: true, allow_bridge: false, allow_pillar: true, max_nodes: 2500, goal_tolerance: 2)
+              returned = Nav::Executor.navigate_to(bot, entry_pos, trace, opts)
+            end
+
+            died = bot.dead?
+            details = {
+              "ore"               => JSON::Any.new(clean_ore),
+              "found_lava"        => JSON::Any.new(false),
+              "blocks_dug"        => JSON::Any.new(blocks_dug.to_i64),
+              "torches_placed"    => JSON::Any.new(torches_placed.to_i64),
+              "lava_plugged"      => JSON::Any.new(lava_plugged.to_i64),
+              "water_plugged"     => JSON::Any.new(water_plugged.to_i64),
+              "flooded"           => JSON::Any.new(flooded),
+              "died"              => JSON::Any.new(died),
+              "returned_to_entry" => JSON::Any.new(returned),
+              "final_y"           => JSON::Any.new(bot.location.block.y.to_i64),
+            }
+            summary = "Lava search found no lava pool down to y=#{bot.location.block.y} (blocks_dug=#{blocks_dug}, lava_plugged=#{lava_plugged}, water_plugged=#{water_plugged}, returned=#{returned})"
+            return ToolExecution.new(false, summary, details)
           end
 
           # Return toward entry column unless asked to stay underground or flooded.
@@ -586,10 +654,35 @@ module RosegoldDragon
           peek_is_water?(peek) ? :water : :lava
         end
 
-        private def self.record_nearby_lava(bot, memory : Brain::Memory?) : Nil
+        private def self.lava_search_found_result(
+          wp : Brain::Waypoint,
+          blocks_dug : Int32,
+          torches_placed : Int32,
+          lava_plugged : Int32,
+          water_plugged : Int32,
+          final_y : Int32,
+        ) : ToolExecution
+          details = {
+            "ore"            => JSON::Any.new("lava_search"),
+            "found_lava"     => JSON::Any.new(true),
+            "blocks_dug"     => JSON::Any.new(blocks_dug.to_i64),
+            "torches_placed" => JSON::Any.new(torches_placed.to_i64),
+            "lava_plugged"   => JSON::Any.new(lava_plugged.to_i64),
+            "water_plugged"  => JSON::Any.new(water_plugged.to_i64),
+            "final_y"        => JSON::Any.new(final_y.to_i64),
+            "lava_pool"      => JSON::Any.new({
+              "x" => JSON::Any.new(wp.x.to_i64),
+              "y" => JSON::Any.new(wp.y.to_i64),
+              "z" => JSON::Any.new(wp.z.to_i64),
+            }),
+          }
+          ToolExecution.new(true, "Found lava_pool at (#{wp.x}, #{wp.y}, #{wp.z}) (blocks_dug=#{blocks_dug}, y=#{final_y})", details)
+        end
+
+        private def self.record_nearby_lava(bot, memory : Brain::Memory?, radius : Int32 = 24) : Nil
           return unless memory
           return if memory.has?("lava_pool")
-          hits = bot.find_blocks("lava", radius: 24, limit: 8)
+          hits = bot.find_blocks("lava", radius: radius, limit: 8)
           hits.each do |snap|
             if snap.properties["level"]? == "0"
               memory.set("lava_pool", bot.world.name, snap.position.x, snap.position.y, snap.position.z)

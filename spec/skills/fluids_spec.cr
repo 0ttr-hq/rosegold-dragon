@@ -86,4 +86,13 @@ describe RosegoldDragon::Skills::Fluids do
       RosegoldDragon::Skills::Fluids.default_max_time_s("water").should eq(60)
     end
   end
+
+  describe ".stale_lava_waypoint?" do
+    it "flags lava_pool as stale when navigated within 16 blocks and no source found" do
+      wp = RosegoldDragon::Brain::Waypoint.new("lava_pool", "overworld", 100, 40, -50)
+      RosegoldDragon::Skills::Fluids.stale_lava_waypoint?(wp, 102.0, 40.0, -48.0, 0, scan_radius: 16).should be_true
+      RosegoldDragon::Skills::Fluids.stale_lava_waypoint?(wp, 102.0, 40.0, -48.0, 2, scan_radius: 16).should be_false
+      RosegoldDragon::Skills::Fluids.stale_lava_waypoint?(wp, 140.0, 40.0, -48.0, 0, scan_radius: 16).should be_false
+    end
+  end
 end

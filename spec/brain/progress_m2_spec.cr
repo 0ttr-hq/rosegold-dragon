@@ -52,7 +52,7 @@ describe RosegoldDragon::Brain::ProgressM2 do
     res_flint.recommended.should contain("flint_and_steel")
   end
 
-  it "evaluates S3 portal building and switches fallback when obsidian is nearby" do
+  it "evaluates S3 portal building only when a method works and switches fallback when obsidian is nearby" do
     mem = RosegoldDragon::Brain::Memory.new
     inv = base_m2_inv.merge({
       "iron_pickaxe"    => 1,
@@ -60,7 +60,8 @@ describe RosegoldDragon::Brain::ProgressM2 do
       "flint_and_steel" => 1,
       "cobblestone"     => 40,
     })
-    res = RosegoldDragon::Brain::ProgressM2.evaluate(inv, "minecraft:overworld", mem)
+    flags_lava = RosegoldDragon::Brain::ProgressM2::Flags.new(nearby_lava: true)
+    res = RosegoldDragon::Brain::ProgressM2.evaluate(inv, "minecraft:overworld", mem, flags_lava)
     res.stage.should eq(RosegoldDragon::Brain::ProgressM2::Stage::S3Portal)
     res.recommended.should contain("build_portal")
     res.fallback.should contain("explore")
@@ -68,7 +69,77 @@ describe RosegoldDragon::Brain::ProgressM2 do
 
     flags = RosegoldDragon::Brain::ProgressM2::Flags.new(nearby_obsidian: true)
     res_ruined = RosegoldDragon::Brain::ProgressM2.evaluate(inv, "minecraft:overworld", mem, flags)
+    res_ruined.recommended.should contain("build_portal")
     res_ruined.fallback.should contain("repair")
+  end
+
+  it "runs S3 lava search alternation when no lava and no obsidian is known" do
+    mem = RosegoldDragon::Brain::Memory.new
+    inv = base_m2_inv.merge({
+      "iron_pickaxe"    => 1,
+      "bucket"          => 1,
+      "flint_and_steel" => 1,
+      "cobblestone"     => 40,
+    })
+
+    # Day turns 0, 1 -> explore 64; turn 2 -> mine_ore lava_search; never build_portal or gather obsidian.
+    [0, 1, 2, 3, 4, 5].each do |turn|
+      flags = RosegoldDragon::Brain::ProgressM2::Flags.new(
+        time_of_day: 2_000_i64,
+        explore_direction: "south",
+        lava_search_turns: turn,
+      )
+      res = RosegoldDragon::Brain::ProgressM2.evaluate(inv, "minecraft:overworld", mem, flags)
+      res.stage.should eq(RosegoldDragon::Brain::ProgressM2::Stage::S3Portal)
+      res.recommended.should_not contain("build_portal")
+      res.recommended.should_not contain("obsidian")
+      res.fallback.should_not contain("obsidian")
+      if (turn + 1) % 3 == 0
+        res.recommended.should eq("mine_ore {\"ore\": \"lava_search\", \"count\": 1}")
+      else
+        res.recommended.should eq("explore {\"distance\": 64, \"direction\": \"south\"}")
+      end
+    end
+
+    # Always mine_ore lava_search at night when no lava/obsidian is known.
+    night_flags = RosegoldDragon::Brain::ProgressM2::Flags.new(
+      time_of_day: 15_000_i64,
+      lava_search_turns: 0,
+    )
+    res_night = RosegoldDragon::Brain::ProgressM2.evaluate(inv, "minecraft:overworld", mem, night_flags)
+    res_night.stage.should eq(RosegoldDragon::Brain::ProgressM2::Stage::S3Portal)
+    res_night.recommended.should eq("mine_ore {\"ore\": \"lava_search\", \"count\": 1}")
+
+    # With lava_pool in memory, recommends build_portal.
+    mem_lava = RosegoldDragon::Brain::Memory.new
+    mem_lava.set("lava_pool", "overworld", 40, 32, -18)
+    res_mem = RosegoldDragon::Brain::ProgressM2.evaluate(inv, "minecraft:overworld", mem_lava)
+    res_mem.stage.should eq(RosegoldDragon::Brain::ProgressM2::Stage::S3Portal)
+    res_mem.recommended.should eq("build_portal {\"method\": \"auto\"}")
+
+    # With 10+ obsidian in inventory, recommends build_portal.
+    obs_inv = inv.merge({"obsidian" => 10})
+    res_obs = RosegoldDragon::Brain::ProgressM2.evaluate(obs_inv, "minecraft:overworld", mem)
+    res_obs.recommended.should eq("build_portal {\"method\": \"auto\"}")
+
+    # Stagnation switch in S3 switches to lava search, never build_portal or gather obsidian.
+    stag_flags = RosegoldDragon::Brain::ProgressM2::Flags.new(
+      nearby_lava: true,
+      consecutive_same_rec: 6,
+      explore_direction: "east",
+    )
+    res_stag = RosegoldDragon::Brain::ProgressM2.evaluate(inv, "minecraft:overworld", mem_lava, stag_flags)
+    res_stag.recommended.should_not contain("build_portal")
+    res_stag.recommended.should_not contain("obsidian")
+    res_stag.recommended.should eq("explore {\"distance\": 64, \"direction\": \"south\"}")
+
+    stag_explore = RosegoldDragon::Brain::ProgressM2::Flags.new(
+      consecutive_same_rec: 6,
+      explore_direction: "east",
+      lava_search_turns: 0,
+    )
+    res_stag_exp = RosegoldDragon::Brain::ProgressM2.evaluate(inv, "minecraft:overworld", mem, stag_explore)
+    res_stag_exp.recommended.should eq("mine_ore {\"ore\": \"lava_search\", \"count\": 1}")
   end
 
   it "evaluates S4 enter portal with home_portal fallback coordinates" do
@@ -155,13 +226,15 @@ describe RosegoldDragon::Brain::ProgressM2 do
     s0_cobble.recommended.should contain("cobblestone")
 
     portal_inv = base_m2_inv.merge({"iron_pickaxe" => 1, "bucket" => 1, "flint_and_steel" => 1, "cobblestone" => 40})
-    s3_night = RosegoldDragon::Brain::ProgressM2.evaluate(portal_inv, "minecraft:overworld", mem, night_flags)
+    night_lava_flags = RosegoldDragon::Brain::ProgressM2::Flags.new(time_of_day: 37_000_i64, in_shelter: false, nearby_lava: true)
+    s3_night = RosegoldDragon::Brain::ProgressM2.evaluate(portal_inv, "minecraft:overworld", mem, night_lava_flags)
     s3_night.recommended.should eq("build_shelter {}")
 
-    s3_sheltered = RosegoldDragon::Brain::ProgressM2.evaluate(portal_inv, "minecraft:overworld", mem, shelter_flags)
+    shelter_lava_flags = RosegoldDragon::Brain::ProgressM2::Flags.new(time_of_day: 37_000_i64, in_shelter: true, nearby_lava: true)
+    s3_sheltered = RosegoldDragon::Brain::ProgressM2.evaluate(portal_inv, "minecraft:overworld", mem, shelter_lava_flags)
     s3_sheltered.recommended.should contain("wait_or_unstuck")
 
-    day_flags = RosegoldDragon::Brain::ProgressM2::Flags.new(time_of_day: 24_500_i64)
+    day_flags = RosegoldDragon::Brain::ProgressM2::Flags.new(time_of_day: 24_500_i64, nearby_lava: true)
     s3_day = RosegoldDragon::Brain::ProgressM2.evaluate(portal_inv, "minecraft:overworld", mem, day_flags)
     s3_day.recommended.should contain("build_portal")
   end

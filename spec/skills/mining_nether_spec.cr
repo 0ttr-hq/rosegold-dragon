@@ -156,6 +156,11 @@ describe "M2 Mining, Fluids, Nether, Blaze, and Crafting helpers" do
 
     RosegoldDragon::Skills::Mining.safe_collected_count(6, 0).should eq(0)
     RosegoldDragon::Skills::Mining.safe_collected_count(2, 7).should eq(5)
+
+    RosegoldDragon::Skills::Mining.target_y("lava_search", 64).should eq(-50)
+    RosegoldDragon::Skills::Mining.ore_blocks("lava_search").should be_empty
+    RosegoldDragon::Skills::Mining.has_required_pickaxe?("lava_search", {"iron_pickaxe" => 1}).should be_true
+    RosegoldDragon::Skills::Mining.has_required_pickaxe?("lava_search", {"wooden_pickaxe" => 1}).should be_false
   end
 
   it "resolves stick/planks, wood deficits, duplicate stations, mixed planks, and smelt fuel" do

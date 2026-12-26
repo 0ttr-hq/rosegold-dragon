@@ -82,6 +82,21 @@ module RosegoldDragon
         end
       end
 
+      def self.stale_lava_waypoint?(
+        wp : Brain::Waypoint,
+        bot_x : Float64,
+        bot_y : Float64,
+        bot_z : Float64,
+        found_sources : Int32,
+        scan_radius : Int32 = 16,
+      ) : Bool
+        return false if found_sources > 0
+        dx = (wp.x + 0.5) - bot_x
+        dy = (wp.y + 0.5) - bot_y
+        dz = (wp.z + 0.5) - bot_z
+        Math.sqrt(dx * dx + dy * dy + dz * dz) <= scan_radius.to_f64
+      end
+
       def self.source_block?(
         name : String,
         properties : Hash(String, String),
@@ -130,20 +145,27 @@ module RosegoldDragon
           end
 
           sources = find_source_blocks(bot, clean, radius: max_radius, limit: 32)
+          wp_timed_out = false
           if sources.empty? && clean == "lava" && memory
             if wp = memory.get("lava_pool")
               if wp.dimension == bot.world.name.lchop("minecraft:")
                 wp_vec = Rosegold::Vec3i.new(wp.x, wp.y, wp.z)
-                approach_source(bot, wp_vec, deadline, trace)
+                wp_status = approach_source(bot, wp_vec, deadline, trace)
+                wp_timed_out = wp_status == :timeout
                 sources = find_source_blocks(bot, clean, radius: 16, limit: 16)
+                loc = bot.location
+                if stale_lava_waypoint?(wp, loc.x, loc.y, loc.z, sources.size, scan_radius: 16)
+                  memory.delete("lava_pool")
+                end
               end
             end
           end
 
           if sources.empty?
-            return ToolExecution.new(false, "No #{clean} source block found within #{max_radius} blocks", {
+            empty_reason = wp_timed_out ? "timeout" : "no_path"
+            return ToolExecution.new(false, "No #{clean} source block found within #{max_radius} blocks (reason=#{empty_reason})", {
               "fluid"  => JSON::Any.new(clean),
-              "reason" => JSON::Any.new("no_path"),
+              "reason" => JSON::Any.new(empty_reason),
             })
           end
 
