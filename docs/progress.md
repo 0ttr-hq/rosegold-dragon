@@ -1,5 +1,14 @@
 # Progress Log
 
+
+## 2026-12-26: M2 rounds 4 and 5 (review fixes, first full 90 minute run)
+
+- Round 4 (`c664af5`, agy-acp): fixed the three review findings. Portal casting works out its bucket plan (`Portal.cast_bucket_plan`) and no longer fills the only bucket with water before the lava trip; fluid stands include the distance-1 shore offsets and the bot navigates toward a source when no stand is found; `gather_blocks` rejects raw water and lava.
+- Full benchmark of `c664af5`, 5 fixed seeds in parallel, 90 minute limit: **0/5 passed**, stages S1, S3, S3, S3, S3. No portal was lit. Details are in `runs/m2-qwen3.5-9b/SUMMARY.md`.
+- Round 5 (`982ac34` to `cd6668c`, agy-acp plus two small direct commits), from the run 4 traces: multi-leg lava approach with failure reasons, S3 ladder that searches for lava (`mine_ore lava_search`) in place of repeating `gather_blocks obsidian`, escape from a sealed shelter and a coal fuel fallback, `Fiber.yield` in the A* loop and block scans, and `end_reason = "disconnected"`.
+- Round 5 smoke run (2 seeds, 45 minutes): 0/2, both at S3. The lava approach still fails on taiga-forest-04, and night waiting used 42 of 63 and 49 of 89 turns.
+- Open after round 5: why the lava approach makes no progress toward a pool 31 blocks below the surface; night waiting at S3 (the bot could dig for lava underground at night); no full run of the round 5 code yet.
+
 ## 2026-12-26: M2 live results after rounds 2 and 3, and the seed fix
 
 - Seed bug: `scripts/run-m2-benchmark.sh` and `harness/docker-compose.yml` set `LEVEL_SEED`, which the `itzg/minecraft-server` image ignores. `server.properties` had an empty `level-seed=`, so every Docker run so far used a random world. Both files now set `SEED`, and `level-seed=1001` and `level-seed=2048` were confirmed inside the running containers. The first M2 benchmark and the round 2 run below were therefore on random worlds, not the fixed seeds. The M1 results used native server mode, which writes `level-seed` directly.
