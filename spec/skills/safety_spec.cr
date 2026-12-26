@@ -87,4 +87,50 @@ describe RosegoldDragon::Skills::Safety do
       kind.should eq(RosegoldDragon::Skills::Safety::InterruptKind::None)
     end
   end
+
+  describe ".evaluate_nether" do
+    it "stays inactive outside the Nether" do
+      kind = RosegoldDragon::Skills::Safety.evaluate_nether(
+        dimension: "minecraft:overworld",
+        health: 20.0,
+        food: 20,
+        in_fire_or_lava: false,
+        has_food: true,
+        fireball_closing: true,
+        ghast_in_open: true,
+      )
+      kind.should eq(RosegoldDragon::Skills::Safety::InterruptKind::None)
+    end
+
+    it "triggers SidestepFireball, GhastCover, PillarThreat, and TunnelWitherSkeleton in priority order" do
+      RosegoldDragon::Skills::Safety.evaluate_nether(
+        "minecraft:the_nether", 20.0, 20, false, true,
+        fireball_closing: true, ghast_in_open: true,
+      ).should eq(RosegoldDragon::Skills::Safety::InterruptKind::SidestepFireball)
+
+      RosegoldDragon::Skills::Safety.evaluate_nether(
+        "minecraft:the_nether", 20.0, 20, false, true,
+        ghast_in_open: true, hoglin_or_brute_dist: 4.0,
+      ).should eq(RosegoldDragon::Skills::Safety::InterruptKind::GhastCover)
+
+      RosegoldDragon::Skills::Safety.evaluate_nether(
+        "minecraft:the_nether", 20.0, 20, false, true,
+        hoglin_or_brute_dist: 6.0,
+      ).should eq(RosegoldDragon::Skills::Safety::InterruptKind::PillarThreat)
+
+      RosegoldDragon::Skills::Safety.evaluate_nether(
+        "minecraft:the_nether", 20.0, 20, false, true,
+        wither_skeleton_dist: 5.0,
+      ).should eq(RosegoldDragon::Skills::Safety::InterruptKind::TunnelWitherSkeleton)
+    end
+
+    it "computes closing projectile and perpendicular sidestep vectors" do
+      RosegoldDragon::Skills::Safety.closing_projectile?(0.0, 64.0, 0.0, 10.0, 64.0, 0.0, -0.5, 0.0, 0.0).should be_true
+      RosegoldDragon::Skills::Safety.closing_projectile?(0.0, 64.0, 0.0, 10.0, 64.0, 0.0, 0.5, 0.0, 0.0).should be_false
+
+      sx, sz = RosegoldDragon::Skills::Safety.sidestep_vector(0.0, 0.0, 10.0, 0.0, 3.0)
+      sx.should be_close(0.0, 1e-6)
+      sz.should be_close(3.0, 1e-6)
+    end
+  end
 end

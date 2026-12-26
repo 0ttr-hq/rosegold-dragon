@@ -73,4 +73,26 @@ describe RosegoldDragon::Nav::Hazards do
     world.set(3, 64, 0, "lava")
     RosegoldDragon::Nav::Hazards.safe_to_dig?(world, RosegoldDragon::Nav::BlockPos.new(2, 64, 0)).should be_false
   end
+
+  it "applies Nether hazard profile multipliers and treats nether_portal as passable" do
+    profile = RosegoldDragon::Nav::Hazards.profile("minecraft:the_nether")
+    profile.slow_cost_multiplier.should eq(2.0)
+    profile.drop_edge_cost_multiplier.should eq(3.0)
+    profile.portal_passable.should be_true
+    RosegoldDragon::Nav::WorldView.non_solid_block?("nether_portal").should be_true
+
+    world = RosegoldDragon::Nav::InMemoryWorldView.new(ground_y: 60, min_y: 0, max_y: 127, ground_block: "netherrack")
+    RosegoldDragon::Nav::Hazards.step_cost_multiplier(world, RosegoldDragon::Nav::BlockPos.new(0, 61, 0), profile).should eq(1.0)
+
+    world.set(0, 60, 0, "soul_sand")
+    RosegoldDragon::Nav::Hazards.step_cost_multiplier(world, RosegoldDragon::Nav::BlockPos.new(0, 61, 0), profile).should eq(2.0)
+
+    world.set(0, 60, 0, "soul_soil")
+    RosegoldDragon::Nav::Hazards.step_cost_multiplier(world, RosegoldDragon::Nav::BlockPos.new(0, 61, 0), profile).should eq(2.0)
+
+    # Carve a 5-block drop directly east of (5, 61, 0).
+    world.fill(6, 56, 0, 6, 61, 0, "air")
+    RosegoldDragon::Nav::Hazards.near_deep_drop?(world, RosegoldDragon::Nav::BlockPos.new(5, 61, 0), 3).should be_true
+    RosegoldDragon::Nav::Hazards.step_cost_multiplier(world, RosegoldDragon::Nav::BlockPos.new(5, 61, 0), profile).should eq(3.0)
+  end
 end
