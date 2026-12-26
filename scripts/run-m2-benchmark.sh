@@ -112,7 +112,7 @@ services:
       SPAWN_PROTECTION: "0"
       MAX_TICK_TIME: "-1"
       DIFFICULTY: "normal"
-      LEVEL_SEED: "${seed_value}"
+      SEED: "${seed_value}"
       VIEW_DISTANCE: "8"
       SIMULATION_DISTANCE: "8"
       ENABLE_RCON: "false"
