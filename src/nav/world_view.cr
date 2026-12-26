@@ -97,6 +97,7 @@ module RosegoldDragon
         "cobweb",
         "fire",
         "soul_fire",
+        "nether_portal",
         "sweet_berry_bush",
         "wither_rose",
         "powder_snow",

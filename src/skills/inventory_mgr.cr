@@ -241,6 +241,12 @@ module RosegoldDragon
         WOOD_PLANKS.find { |p| inv.fetch(p, 0) > 0 }
       end
 
+      def self.best_plank_in(inv : Hash(String, Int32)) : String?
+        present = WOOD_PLANKS.select { |p| inv.fetch(p, 0) > 0 }
+        return nil if present.empty?
+        present.max_by { |p| inv.fetch(p, 0) }
+      end
+
       def self.any_log_in(inv : Hash(String, Int32)) : String?
         WOOD_LOGS.find { |l| inv.fetch(l, 0) > 0 }
       end
@@ -279,6 +285,8 @@ module RosegoldDragon
           next if slot.empty?
           inv[slot.name] += slot.count.to_i32
         end
+        off = bot.inventory.off_hand
+        inv[off.name] += off.count.to_i32 unless off.empty?
         inv
       end
 
@@ -301,6 +309,14 @@ module RosegoldDragon
         blk = best_scaffold(inv)
         return nil unless blk
         bot.inventory.pick(blk) ? blk : nil
+      end
+
+      def self.pick_cobblestone_or_scaffold(bot, cobble_only : Bool = false) : String?
+        if bot.inventory.count("cobblestone") > 0 && bot.inventory.pick("cobblestone")
+          return "cobblestone"
+        end
+        return nil if cobble_only
+        pick_scaffold_block(bot)
       end
     end
   end

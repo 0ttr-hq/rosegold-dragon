@@ -38,6 +38,7 @@ module RosegoldDragon
       property max_nodes : Int32
       property max_radius : Int32
       property goal_tolerance : Int32
+      property hazard_profile : Hazards::Profile?
 
       def initialize(
         @allow_dig : Bool = true,
@@ -46,6 +47,7 @@ module RosegoldDragon
         @max_nodes : Int32 = 4000,
         @max_radius : Int32 = 48,
         @goal_tolerance : Int32 = 1,
+        @hazard_profile : Hazards::Profile? = nil,
       )
       end
     end
@@ -226,6 +228,18 @@ module RosegoldDragon
         ].any? { |dx, dy, dz| safe_stand_on?(world, pos.plus(dx, dy, dz)) }
       end
 
+      private def self.move_cost(
+        world : WorldView,
+        target : BlockPos,
+        base_cost : Float64,
+        options : PathOptions,
+      ) : Float64
+        profile = options.hazard_profile
+        mult = profile ? Hazards.step_cost_multiplier(world, target, profile) : 1.0
+        adj = Hazards.adjacent_penalty(world, target.x, target.y, target.z, profile)
+        base_cost * mult + adj
+      end
+
       private def self.each_neighbor(
         world : WorldView,
         cur : BlockPos,
@@ -245,14 +259,13 @@ module RosegoldDragon
 
           if clearance_ok?(world, nxt)
             floor = nxt.plus(0, -1, 0)
-            adj = Hazards.adjacent_penalty(world, nxt.x, nxt.y, nxt.z)
 
             if safe_stand_on?(world, floor)
               move_kind = in_water && world.water?(nxt) ? MoveKind::Swim : MoveKind::Walk
               base_cost = move_kind == MoveKind::Swim ? 2.0 : 1.0
-              yield Step.new(nxt, move_kind, cost: base_cost + adj)
+              yield Step.new(nxt, move_kind, cost: move_cost(world, nxt, base_cost, options))
             elsif world.water?(nxt)
-              yield Step.new(nxt, MoveKind::Swim, cost: 2.0 + adj)
+              yield Step.new(nxt, MoveKind::Swim, cost: move_cost(world, nxt, 2.0, options))
             else
               # Check Drop into column (nxt.x, < nxt.y, nxt.z)
               emit_drop(world, cur, dx, dz, origin, options, &block)
@@ -261,7 +274,7 @@ module RosegoldDragon
               if options.allow_bridge && standing_solid && !Hazards.void?(world, floor.y)
                 floor_name = world.block_name(floor)
                 if floor_name && world.passable?(floor) && !Hazards.hazard?(floor_name) && (placed_under || has_solid_neighbor?(world, floor))
-                  yield Step.new(nxt, MoveKind::Bridge, place_pos: floor, cost: 4.0 + adj)
+                  yield Step.new(nxt, MoveKind::Bridge, place_pos: floor, cost: move_cost(world, nxt, 4.0, options))
                 end
               end
             end
@@ -269,7 +282,7 @@ module RosegoldDragon
             # DigThrough horizontally if landing floor is safe and solid
             floor = nxt.plus(0, -1, 0)
             if safe_stand_on?(world, floor)
-              emit_dig_move(world, nxt, [nxt, nxt.plus(0, 1, 0)], &block)
+              emit_dig_move(world, nxt, [nxt, nxt.plus(0, 1, 0)], options, &block)
             end
           end
 
@@ -278,12 +291,11 @@ module RosegoldDragon
           if cur_headroom && within_radius?(up_pos, origin, options.max_radius)
             up_floor = up_pos.plus(0, -1, 0) # (x+dx, y, z+dz)
             if clearance_ok?(world, up_pos) && safe_stand_on?(world, up_floor)
-              adj = Hazards.adjacent_penalty(world, up_pos.x, up_pos.y, up_pos.z)
               move_kind = in_water ? MoveKind::Swim : MoveKind::StepUp
               cost = in_water ? 2.2 : 1.6
-              yield Step.new(up_pos, move_kind, cost: cost + adj)
+              yield Step.new(up_pos, move_kind, cost: move_cost(world, up_pos, cost, options))
             elsif options.allow_dig && standing_solid && safe_stand_on?(world, up_floor)
-              emit_dig_move(world, up_pos, [cur.plus(0, 2, 0), up_pos, up_pos.plus(0, 1, 0)], extra_cost: 0.8, &block)
+              emit_dig_move(world, up_pos, [cur.plus(0, 2, 0), up_pos, up_pos.plus(0, 1, 0)], options, extra_cost: 0.8, &block)
             end
           end
 
@@ -296,7 +308,7 @@ module RosegoldDragon
                 # Must clear (x+dx, y+1, z+dz), (x+dx, y, z+dz), and (x+dx, y-1, z+dz)
                 cells = [cur.plus(dx, 1, dz), cur.plus(dx, 0, dz), down_pos]
                 if cells.any? { |c| !world.passable?(c) }
-                  emit_dig_move(world, down_pos, cells, extra_cost: 0.6, &block)
+                  emit_dig_move(world, down_pos, cells, options, extra_cost: 0.6, &block)
                 end
               end
             end
@@ -319,22 +331,19 @@ module RosegoldDragon
           c2_floor = world.block_name(c2.plus(0, -1, 0))
           next if Hazards.hazard?(c1_floor) || Hazards.hazard?(c2_floor)
 
-          adj = Hazards.adjacent_penalty(world, nxt.x, nxt.y, nxt.z)
-          yield Step.new(nxt, MoveKind::Walk, cost: 1.41421356 + adj)
+          yield Step.new(nxt, MoveKind::Walk, cost: move_cost(world, nxt, 1.41421356, options))
         end
 
         # 3. Swim vertically up/down when in water
         if in_water
           swim_up = cur.plus(0, 1, 0)
           if within_radius?(swim_up, origin, options.max_radius) && clearance_ok?(world, swim_up)
-            adj = Hazards.adjacent_penalty(world, swim_up.x, swim_up.y, swim_up.z)
-            yield Step.new(swim_up, MoveKind::Swim, cost: 2.0 + adj)
+            yield Step.new(swim_up, MoveKind::Swim, cost: move_cost(world, swim_up, 2.0, options))
           end
 
           swim_down = cur.plus(0, -1, 0)
           if within_radius?(swim_down, origin, options.max_radius) && world.water?(swim_down) && clearance_ok?(world, swim_down)
-            adj = Hazards.adjacent_penalty(world, swim_down.x, swim_down.y, swim_down.z)
-            yield Step.new(swim_down, MoveKind::Swim, cost: 2.0 + adj)
+            yield Step.new(swim_down, MoveKind::Swim, cost: move_cost(world, swim_down, 2.0, options))
           end
         end
 
@@ -342,8 +351,7 @@ module RosegoldDragon
         if options.allow_pillar && standing_solid && !in_water && cur_headroom
           pillar_up = cur.plus(0, 1, 0)
           if within_radius?(pillar_up, origin, options.max_radius) && clearance_ok?(world, pillar_up)
-            adj = Hazards.adjacent_penalty(world, pillar_up.x, pillar_up.y, pillar_up.z)
-            yield Step.new(pillar_up, MoveKind::Pillar, place_pos: cur, cost: 5.0 + adj)
+            yield Step.new(pillar_up, MoveKind::Pillar, place_pos: cur, cost: move_cost(world, pillar_up, 5.0, options))
           end
         end
       end
@@ -373,8 +381,7 @@ module RosegoldDragon
             if within_radius?(landing, origin, options.max_radius) &&
                Hazards.safe_fall?(depth, landing_is_water: true) &&
                clearance_ok?(world, landing)
-              adj = Hazards.adjacent_penalty(world, landing.x, landing.y, landing.z)
-              yield Step.new(landing, MoveKind::Drop, cost: 1.2 + depth * 0.4 + adj)
+              yield Step.new(landing, MoveKind::Drop, cost: move_cost(world, landing, 1.2 + depth * 0.4, options))
             end
             break
           elsif world.solid?(nx, below_y, nz)
@@ -386,8 +393,7 @@ module RosegoldDragon
             if within_radius?(landing, origin, options.max_radius) &&
                Hazards.safe_fall?(fall_blocks, landing_is_water: false) &&
                clearance_ok?(world, landing)
-              adj = Hazards.adjacent_penalty(world, landing.x, landing.y, landing.z)
-              yield Step.new(landing, MoveKind::Drop, cost: 1.1 + fall_blocks * 0.5 + adj)
+              yield Step.new(landing, MoveKind::Drop, cost: move_cost(world, landing, 1.1 + fall_blocks * 0.5, options))
             end
             break
           end
@@ -398,6 +404,7 @@ module RosegoldDragon
         world : WorldView,
         target : BlockPos,
         cells : Array(BlockPos),
+        options : PathOptions,
         extra_cost : Float64 = 0.0,
         &block : Step -> Nil
       ) : Nil
@@ -419,12 +426,11 @@ module RosegoldDragon
 
         return if digs.empty?
 
-        adj = Hazards.adjacent_penalty(world, target.x, target.y, target.z)
         yield Step.new(
           pos: target,
           move: MoveKind::DigThrough,
           dig_positions: digs,
-          cost: 1.5 + extra_cost + dig_total_cost + adj,
+          cost: move_cost(world, target, 1.5 + extra_cost + dig_total_cost, options),
         )
       end
 

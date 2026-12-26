@@ -50,7 +50,7 @@ module RosegoldDragon
           end
 
           begin
-            execute_step(bot, step)
+            execute_step(bot, step, options)
           rescue Rosegold::Physics::MovementStuck
             clear_obstructing_leaves(bot)
             nudge_unstuck(bot)
@@ -85,8 +85,9 @@ module RosegoldDragon
         follow(bot, new_path, trace, goal, options, replan_depth: next_depth)
       end
 
-      private def self.execute_step(bot, step : Step) : Nil
+      private def self.execute_step(bot, step : Step, options : PathOptions = PathOptions.new) : Nil
         target_vec = Rosegold::Vec3d.new(step.pos.x + 0.5, step.pos.y.to_f64, step.pos.z + 0.5)
+        in_nether_profile = options.hazard_profile.try(&.dimension) == "the_nether"
 
         case step.move
         when MoveKind::DigThrough
@@ -99,18 +100,26 @@ module RosegoldDragon
           end
           bot.move_to(target_vec, stuck_timeout_ticks: 35)
         when MoveKind::Bridge
-          if ppos = step.place_pos
-            if Skills::InventoryMgr.pick_scaffold_block(bot)
-              if support = find_placement_support(bot, ppos)
-                against, face = support
-                bot.stop_digging
-                bot.wait_tick if bot.connected?
-                bot.place_block_against(against, face)
-                bot.wait_ticks(2) if bot.connected?
+          if in_nether_profile
+            bot.sneak(true)
+          end
+          begin
+            if ppos = step.place_pos
+              picked = Skills::InventoryMgr.pick_cobblestone_or_scaffold(bot, cobble_only: in_nether_profile)
+              if picked
+                if support = find_placement_support(bot, ppos)
+                  against, face = support
+                  bot.stop_digging
+                  bot.wait_tick if bot.connected?
+                  bot.place_block_against(against, face)
+                  bot.wait_ticks(2) if bot.connected?
+                end
               end
             end
+            bot.move_to(target_vec, stuck_timeout_ticks: 35)
+          ensure
+            bot.sneak(false) if in_nether_profile && bot.connected?
           end
-          bot.move_to(target_vec, stuck_timeout_ticks: 35)
         when MoveKind::Pillar
           if ppos = step.place_pos
             if Skills::InventoryMgr.pick_scaffold_block(bot)
