@@ -184,6 +184,9 @@ module RosegoldDragon
         cur_dir = CARDINALS[dir_idx % 4]
         next_dir = CARDINALS[(dir_idx + 1) % 4]
 
+        exp_dir = CARDINALS.includes?(flags.explore_direction) ? flags.explore_direction : "east"
+        exp_step = "explore {\"distance\": 32, \"direction\": \"#{exp_dir}\"}"
+
         stage, stage_rec, stage_fb, complete_m2 =
           if been_to_nether && blaze_rods >= 6
             rec = if ender_pearls >= 16
@@ -214,7 +217,7 @@ module RosegoldDragon
                     elsif flags.nearby_passive_food && !flags.last_hunt_failed
                       "hunt_mobs {\"mob_type\": \"food\", \"count\": 4}"
                     else
-                      "explore {\"distance\": 32}"
+                      exp_step
                     end
                   else
                     "enter_portal {}"
@@ -222,19 +225,19 @@ module RosegoldDragon
             fb = if wp = memory.get("home_portal")
                    "move_to {\"x\": #{wp.x}, \"y\": #{wp.y}, \"z\": #{wp.z}} then enter_portal {}"
                  else
-                   "explore {\"distance\": 32}"
+                   exp_step
                  end
             {Stage::S4Enter, rec, fb, false}
           elsif s2_done && has_sword
             fb = if flags.nearby_obsidian
                    "build_portal {\"method\": \"repair\"}"
                  else
-                   "explore {\"distance\": 32}"
+                   exp_step
                  end
             {Stage::S3Portal, "build_portal {\"method\": \"auto\"}", fb, false}
           elsif !s0_done
             rec = s0_recommended(inventory, has_table, has_furnace, has_stone_or_better_pick, has_sword)
-            {Stage::S0BaseKit, rec, "explore {\"distance\": 32}", false}
+            {Stage::S0BaseKit, rec, exp_step, false}
           elsif !s1_done
             deficit = iron_needed_for_kit - iron_ingots
             rec = if raw_iron >= deficit
@@ -242,15 +245,15 @@ module RosegoldDragon
                   else
                     "mine_ore {\"ore\": \"iron\", \"count\": #{deficit - raw_iron}}"
                   end
-            {Stage::S1Iron, rec, "explore {\"distance\": 32} then mine_ore {\"ore\": \"iron\", \"count\": #{deficit}}", false}
+            {Stage::S1Iron, rec, "#{exp_step} then mine_ore {\"ore\": \"iron\", \"count\": #{deficit}}", false}
           elsif !s2_done
             rec = s2_recommended(has_iron_pick, has_bucket, has_flint_and_steel, has_shield, iron_ingots, flint, cobble)
-            {Stage::S2Kit, rec, "explore {\"distance\": 32}", false}
+            {Stage::S2Kit, rec, exp_step, false}
           else
             fb = if flags.nearby_obsidian
                    "build_portal {\"method\": \"repair\"}"
                  else
-                   "explore {\"distance\": 32}"
+                   exp_step
                  end
             {Stage::S3Portal, "build_portal {\"method\": \"auto\"}", fb, false}
           end
@@ -274,7 +277,24 @@ module RosegoldDragon
           raw_iron: raw_iron,
           iron_deficit: iron_deficit,
           cur_dir: cur_dir,
+          exp_step: exp_step,
         )
+
+        is_night = night_overworld?(dim, flags.time_of_day)
+        if flags.consecutive_same_rec >= 6 && !(is_night && flags.in_shelter && recommended.starts_with?("wait_or_unstuck "))
+          recommended, fallback = apply_stagnation_switch(
+            recommended: recommended,
+            stage_fb: fallback,
+            in_nether: in_nether,
+            is_night: is_night,
+            has_stone_or_better_pick: has_stone_or_better_pick,
+            s1_done: s1_done,
+            iron_deficit: iron_deficit,
+            raw_iron: raw_iron,
+            exp_dir: exp_dir,
+            next_dir: next_dir,
+          )
+        end
 
         progress = build_progress(
           stage: stage,
@@ -317,6 +337,36 @@ module RosegoldDragon
         inv.fetch(item, 0) + inv.fetch("minecraft:#{item}", 0)
       end
 
+      private def self.apply_stagnation_switch(
+        *,
+        recommended : String,
+        stage_fb : String,
+        in_nether : Bool,
+        is_night : Bool,
+        has_stone_or_better_pick : Bool,
+        s1_done : Bool,
+        iron_deficit : Int32,
+        raw_iron : Int32,
+        exp_dir : String,
+        next_dir : String,
+      ) : {String, String}
+        if in_nether
+          return {"nether_travel {\"direction\": \"#{next_dir}\", \"distance\": 64, \"mode\": \"tunnel\"}", stage_fb}
+        end
+
+        if is_night
+          return {"build_shelter {}", "wait_or_unstuck {\"ticks\": 200}"}
+        end
+
+        if recommended.starts_with?("explore ") && has_stone_or_better_pick && !s1_done
+          need = Math.max(1, iron_deficit - raw_iron)
+          return {"mine_ore {\"ore\": \"iron\", \"count\": #{need}}", stage_fb}
+        end
+
+        next_explore_dir = CARDINALS[((CARDINALS.index(exp_dir) || 0) + 1) % 4]
+        {"explore {\"distance\": 64, \"direction\": \"#{next_explore_dir}\"}", stage_fb}
+      end
+
       private def self.apply_survival_priority(
         *,
         stage : Stage,
@@ -334,6 +384,7 @@ module RosegoldDragon
         raw_iron : Int32,
         iron_deficit : Int32,
         cur_dir : String,
+        exp_step : String,
       ) : {String, String}
         threat_close = !flags.nearest_threat_dist.nil? && flags.nearest_threat_dist.not_nil! <= 6.0
         already_in_cover = flags.in_shelter || flags.last_tool == "retreat"
@@ -380,7 +431,7 @@ module RosegoldDragon
             rec = "hunt_mobs {\"mob_type\": \"food\", \"count\": 4}"
             fb = stage_rec
           elsif flags.food_bar < 18
-            rec = "explore {\"distance\": 32}"
+            rec = exp_step
             fb = stage_rec
           end
         elsif !in_nether && food_count < 8 && has_sword && flags.nearby_passive_food && !flags.last_hunt_failed && !stage_rec.starts_with?("hunt_mobs ")
@@ -397,7 +448,7 @@ module RosegoldDragon
           elsif !stage_rec.starts_with?("#{lt} ")
             rec = stage_rec
           else
-            rec = in_nether ? "nether_travel {\"direction\": \"#{cur_dir}\", \"distance\": 64, \"mode\": \"tunnel\"}" : "explore {\"distance\": 32}"
+            rec = in_nether ? "nether_travel {\"direction\": \"#{cur_dir}\", \"distance\": 64, \"mode\": \"tunnel\"}" : exp_step
           end
         end
 

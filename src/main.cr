@@ -21,6 +21,7 @@ require "./skills/portal"
 require "./skills/nether"
 require "./skills/blaze"
 require "./brain/memory"
+require "./brain/explore_spiral"
 require "./brain/progress_m2"
 require "./brain/snapshot"
 require "./brain/client"
@@ -57,6 +58,9 @@ module RosegoldDragon
     @death_at : Time::Instant? = nil
     @last_tool_name : String? = nil
     @current_stage : Brain::ProgressM2::Stage? = nil
+    @explore_origin : {Float64, Float64}? = nil
+    @last_m2_rec_tool : String? = nil
+    @last_m2_progress_json : String? = nil
 
     def initialize(@config : Config)
       @trace = Telemetry::Trace.new(@config.trace_dir)
@@ -66,7 +70,8 @@ module RosegoldDragon
       @placed_crafting_table = false
       @placed_furnace = false
       @in_shelter = false
-      @explore_idx = 0
+      @explore_step = 0
+      @stagnant_rec_count = 0
       @last_hunt_failed = false
       @memory = Brain::Memory.new
       @deaths = 0
@@ -177,6 +182,7 @@ module RosegoldDragon
 
           refresh_world_flags(bot, milestone_norm)
 
+          eval_m2 : Brain::ProgressM2::Evaluation? = nil
           if milestone_norm == "M2"
             eval_m2 = evaluate_m2(bot)
             if @current_stage == eval_m2.stage
@@ -262,6 +268,20 @@ module RosegoldDragon
               @recent_tool_failures = 0
             else
               @recent_tool_failures += 1
+            end
+
+            if em = eval_m2
+              progress_json = em.progress.to_json
+              rec_tool = em.recommended.split(' ', 2).first?
+              if @stagnant_rec_count >= 6 && tool_call.tool == rec_tool
+                @stagnant_rec_count = 0
+              elsif progress_json == @last_m2_progress_json && tool_call.tool == @last_m2_rec_tool
+                @stagnant_rec_count += 1
+              else
+                @stagnant_rec_count = 0
+              end
+              @last_m2_progress_json = progress_json
+              @last_m2_rec_tool = rec_tool
             end
           end
 
@@ -469,12 +489,14 @@ module RosegoldDragon
         in_shelter: @in_shelter,
         nearest_threat_dist: nearest_threat_dist,
         turns_in_stage: @turns_in_stage,
+        consecutive_same_rec: @stagnant_rec_count,
         recent_tool_failures: @recent_tool_failures,
         last_tool: @last_tool_name,
         last_tool_noop: @last_tool_noop,
         death_age_seconds: death_age_seconds,
         death_distance: death_distance,
         death_recovery_attempts: @death_recovery_attempts,
+        explore_direction: Brain::ExploreSpiral.step_at(@explore_step).direction,
       )
 
       Brain::ProgressM2.evaluate(inv, bot.world.name, @memory, flags)
@@ -821,31 +843,42 @@ module RosegoldDragon
 
     private def execute_explore(bot : Rosegold::Bot, distance : Int32, direction : String) : ToolExecution
       start_pos = bot.location
-      dirs = [{1, 0}, {0, 1}, {-1, 0}, {0, -1}]
-      dx, dz = case direction
-               when "north" then {0, -1}
-               when "south" then {0, 1}
-               when "east"  then {1, 0}
-               when "west"  then {-1, 0}
-               else
-                 d = dirs[@explore_idx % dirs.size]
-                 @explore_idx += 1
-                 d
-               end
+      @explore_origin ||= {start_pos.x, start_pos.z}
+      origin_x, origin_z = @explore_origin.not_nil!
+
+      used_step = @explore_step
+      explicit_delta = Brain::ExploreSpiral.direction_delta(direction)
+      resolved_dir, dx, dz = if explicit_delta
+                               @explore_step += 1
+                               {direction.downcase, explicit_delta[0], explicit_delta[1]}
+                             else
+                               leg = Brain::ExploreSpiral.step_at(used_step)
+                               @explore_step += 1
+                               {leg.direction, leg.dx, leg.dz}
+                             end
 
       tx = start_pos.block.x + dx * distance
       tz = start_pos.block.z + dz * distance
       ty = find_surface_y(bot, tx, start_pos.block.y, tz)
+      water_blocked = bot.block_at(Rosegold::Vec3i.new(tx, ty - 1, tz)).try { |b| Nav::WorldView.water_block?(b.name) } || false
 
       exec = execute_move_to(bot, tx + 0.5, ty.to_f64, tz + 0.5)
       end_pos = bot.location
       moved = (end_pos - start_pos).length.round(2)
       ok = exec.ok || moved >= Math.min(distance.to_f64 * 0.4, 6.0)
 
+      if water_blocked || !ok
+        @explore_step = Brain::ExploreSpiral.next_leg_start(used_step)
+      end
+
+      dist_from_origin = Brain::ExploreSpiral.distance_from_origin(end_pos.x, end_pos.z, origin_x, origin_z).round(1)
+
       details = exec.details.dup
       details["direction"] = JSON::Any.new(direction)
+      details["resolved_direction"] = JSON::Any.new(resolved_dir)
       details["requested_distance"] = JSON::Any.new(distance.to_i64)
-      ToolExecution.new(ok, "Explored #{direction} (#{moved}m moved to #{end_pos.x.round(1)}, #{end_pos.y.round(1)}, #{end_pos.z.round(1)})", details)
+      details["dist_from_origin"] = JSON::Any.new(dist_from_origin)
+      ToolExecution.new(ok, "Explored #{resolved_dir} (#{moved}m moved to #{end_pos.x.round(1)}, #{end_pos.y.round(1)}, #{end_pos.z.round(1)}, #{dist_from_origin}m from origin)", details)
     end
 
     private def find_surface_y(bot : Rosegold::Bot, x : Int32, approx_y : Int32, z : Int32) : Int32

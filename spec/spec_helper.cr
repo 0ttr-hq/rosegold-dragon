@@ -1,6 +1,7 @@
 require "spec"
 require "../src/tool_execution"
 require "../src/brain/memory"
+require "../src/brain/explore_spiral"
 require "../src/brain/progress_m2"
 require "../src/brain/snapshot"
 require "../src/brain/client"
