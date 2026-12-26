@@ -10,6 +10,7 @@
 #   BOT_TIMEOUT  Hard process timeout in seconds (default: 5700)
 #   BASE_PORT    Starting localhost port; seed i uses BASE_PORT + i (default: 25585)
 #   PARALLEL     Unset/0/false for sequential, 1/true/yes for all 5, or N >= 2 workers
+#   PROJECT_TAG  Optional suffix for the Docker Compose project names, so two suites can run at once
 
 set -euo pipefail
 
@@ -26,6 +27,7 @@ MAX_MINUTES="${MAX_MINUTES:-90}"
 BOT_TIMEOUT="${BOT_TIMEOUT:-5700}"
 BASE_PORT="${BASE_PORT:-25585}"
 PARALLEL="${PARALLEL:-}"
+PROJECT_TAG="${PROJECT_TAG:-}"
 
 TIMESTAMP="$(date -u +%Y%m%dT%H%M%SZ)"
 BENCH_DIR="runs/m2-benchmark-${TIMESTAMP}"
@@ -90,7 +92,7 @@ run_seed() {
   local seed_dir="$BENCH_DIR/$seed_id"
   local data_dir="$seed_dir/mc-data"
   local compose_file="$seed_dir/docker-compose.yml"
-  local project="rosegold-dragon-m2-${seed_id}"
+  local project="rosegold-dragon-m2-${seed_id}${PROJECT_TAG:+-$PROJECT_TAG}"
   local log_file="$seed_dir/run.log"
 
   mkdir -p "$seed_dir"
