@@ -130,6 +130,12 @@ module RosegoldDragon
         end
       end
 
+      def self.night_overworld?(dimension : String, time_of_day : Int64) : Bool
+        return false unless dimension.lchop("minecraft:") == "overworld"
+        tod = time_of_day.abs % 24_000_i64
+        tod >= 12_500_i64 && tod <= 23_000_i64
+      end
+
       def self.evaluate(
         inventory : Hash(String, Int32),
         dimension : String,
@@ -249,7 +255,11 @@ module RosegoldDragon
             {Stage::S3Portal, "build_portal {\"method\": \"auto\"}", fb, false}
           end
 
+        has_pickaxe = has_stone_or_better_pick || inv_count(inventory, "wooden_pickaxe") > 0
+        iron_deficit = Math.max(0, iron_needed_for_kit - iron_ingots)
+
         recommended, fallback = apply_survival_priority(
+          stage: stage,
           stage_rec: stage_rec,
           stage_fb: stage_fb,
           inventory: inventory,
@@ -259,6 +269,10 @@ module RosegoldDragon
           flags: flags,
           food_count: food_count,
           has_sword: has_sword,
+          has_stone_or_better_pick: has_stone_or_better_pick,
+          has_pickaxe: has_pickaxe,
+          raw_iron: raw_iron,
+          iron_deficit: iron_deficit,
           cur_dir: cur_dir,
         )
 
@@ -305,6 +319,7 @@ module RosegoldDragon
 
       private def self.apply_survival_priority(
         *,
+        stage : Stage,
         stage_rec : String,
         stage_fb : String,
         inventory : Hash(String, Int32),
@@ -314,13 +329,19 @@ module RosegoldDragon
         flags : Flags,
         food_count : Int32,
         has_sword : Bool,
+        has_stone_or_better_pick : Bool,
+        has_pickaxe : Bool,
+        raw_iron : Int32,
+        iron_deficit : Int32,
         cur_dir : String,
       ) : {String, String}
         threat_close = !flags.nearest_threat_dist.nil? && flags.nearest_threat_dist.not_nil! <= 6.0
         already_in_cover = flags.in_shelter || flags.last_tool == "retreat"
+        is_night = night_overworld?(dim, flags.time_of_day)
 
         rec = stage_rec
         fb = stage_fb
+        urgent_survival = false
 
         if food_count > 0 &&
            (flags.food_bar <= 8 ||
@@ -329,9 +350,21 @@ module RosegoldDragon
            !(flags.last_tool == "eat_food" && flags.last_tool_noop)
           rec = "eat_food {}"
           fb = flags.in_shelter ? stage_fb : "retreat {\"to\": \"cover\"}"
+          urgent_survival = true
         elsif threat_close && flags.health < 10.0 && !already_in_cover
           rec = "retreat {\"to\": \"cover\"}"
           fb = "wait_or_unstuck {\"ticks\": 40}"
+          urgent_survival = true
+        elsif is_night
+          rec, fb = night_recommendation(
+            stage: stage,
+            stage_rec: stage_rec,
+            in_shelter: flags.in_shelter,
+            has_stone_or_better_pick: has_stone_or_better_pick,
+            has_pickaxe: has_pickaxe,
+            raw_iron: raw_iron,
+            iron_deficit: iron_deficit,
+          )
         elsif (death_wp = memory.get("death")) &&
               death_wp.dimension == dim &&
               !flags.death_distance.nil? && flags.death_distance.not_nil! <= 80.0 &&
@@ -355,10 +388,13 @@ module RosegoldDragon
           fb = stage_rec
         end
 
-        if flags.last_tool_noop && (lt = flags.last_tool) &&
+        if !urgent_survival && flags.last_tool_noop && (lt = flags.last_tool) &&
            {"retreat", "build_shelter", "eat_food", "move_to"}.includes?(lt) &&
            rec.starts_with?("#{lt} ")
-          if !stage_rec.starts_with?("#{lt} ")
+          if is_night
+            rec = "wait_or_unstuck {\"ticks\": 200}"
+            fb = "wait_or_unstuck {\"ticks\": 100}"
+          elsif !stage_rec.starts_with?("#{lt} ")
             rec = stage_rec
           else
             rec = in_nether ? "nether_travel {\"direction\": \"#{cur_dir}\", \"distance\": 64, \"mode\": \"tunnel\"}" : "explore {\"distance\": 32}"
@@ -366,6 +402,31 @@ module RosegoldDragon
         end
 
         {rec, fb}
+      end
+
+      private def self.night_recommendation(
+        *,
+        stage : Stage,
+        stage_rec : String,
+        in_shelter : Bool,
+        has_stone_or_better_pick : Bool,
+        has_pickaxe : Bool,
+        raw_iron : Int32,
+        iron_deficit : Int32,
+      ) : {String, String}
+        if stage == Stage::S1Iron && raw_iron < iron_deficit && has_stone_or_better_pick
+          {"mine_ore {\"ore\": \"iron\", \"count\": #{iron_deficit - raw_iron}}", "build_shelter {}"}
+        elsif (stage == Stage::S0BaseKit || stage == Stage::S2Kit) &&
+              stage_rec.starts_with?("gather_blocks {\"name\": \"cobblestone\"") &&
+              has_pickaxe
+          {stage_rec, "build_shelter {}"}
+        elsif in_shelter && (stage_rec.starts_with?("craft_item ") || stage_rec.starts_with?("smelt_item "))
+          {stage_rec, "wait_or_unstuck {\"ticks\": 200}"}
+        elsif !in_shelter
+          {"build_shelter {}", "retreat {\"to\": \"cover\"}"}
+        else
+          {"wait_or_unstuck {\"ticks\": 200}", "wait_or_unstuck {\"ticks\": 100}"}
+        end
       end
 
       private def self.s0_recommended(

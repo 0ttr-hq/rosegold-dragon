@@ -711,7 +711,11 @@ module RosegoldDragon
       when "mine_ore"
         ore = call.args["ore"].as_s
         count = call.args["count"].as_i
-        Skills::Mining.mine_ore(bot, ore, count, trace: @trace, memory: @memory)
+        is_night = is_m2 && Brain::ProgressM2.night_overworld?(
+          bot.world.name,
+          Brain::SnapshotBuilder.compute_time_of_day(bot.world.name, bot.world.time_of_day, @tick_counter),
+        )
+        Skills::Mining.mine_ore(bot, ore, count, trace: @trace, memory: @memory, seal_entrance: is_m2, stay_underground: is_night)
       when "collect_fluid"
         fluid = call.args["fluid"].as_s
         Skills::Fluids.collect(bot, fluid, trace: @trace, memory: @memory)

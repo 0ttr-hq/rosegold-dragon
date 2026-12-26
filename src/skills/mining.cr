@@ -7,6 +7,7 @@ require "../telemetry/trace"
 require "../brain/memory"
 require "./inventory_mgr"
 require "./safety"
+require "./build"
 
 module RosegoldDragon
   module Skills
@@ -145,6 +146,8 @@ module RosegoldDragon
           trace : Telemetry::Trace? = nil,
           memory : Brain::Memory? = nil,
           max_time_s : Int32 = 180,
+          seal_entrance : Bool = false,
+          stay_underground : Bool = false,
         ) : ToolExecution
           clean_ore = ore.lchop("minecraft:").downcase
           dim = bot.world.name
@@ -170,6 +173,8 @@ module RosegoldDragon
           lava_plugged = 0
           dir_idx = 0
           tunnel_steps = 0
+          staircase_steps = 0
+          entrance_sealed = false
 
           while bot.connected? && !bot.dead? && bot.inventory.count(item_key) < target_total && Time.instant < deadline
             Safety.check_and_react(bot, trace)
@@ -220,6 +225,11 @@ module RosegoldDragon
                   step_dest = feet.plus(dx, -1, dz)
                   begin
                     bot.move_to(Rosegold::Vec3d.new(step_dest.x + 0.5, step_dest.y.to_f64, step_dest.z + 0.5), stuck_timeout_ticks: 25)
+                    staircase_steps += 1
+                    if seal_entrance && !entrance_sealed && staircase_steps == 2
+                      Build.seal_staircase_behind(bot, step_dest, dx, dz)
+                      entrance_sealed = true
+                    end
                   rescue Rosegold::Physics::MovementStuck
                     dir_idx += 1
                   end
@@ -281,9 +291,9 @@ module RosegoldDragon
             end
           end
 
-          # Return toward entry column so the next move_to is reachable.
+          # Return toward entry column unless asked to stay underground during overworld night.
           returned = false
-          if bot.connected? && !bot.dead?
+          if bot.connected? && !bot.dead? && !stay_underground
             opts = Nav::PathOptions.new(allow_dig: true, allow_bridge: false, allow_pillar: true, max_nodes: 2500, goal_tolerance: 2)
             returned = Nav::Executor.navigate_to(bot, entry_pos, trace, opts)
           end
