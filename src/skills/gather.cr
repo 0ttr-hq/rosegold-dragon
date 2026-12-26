@@ -542,6 +542,7 @@ module RosegoldDragon
             bot.find_blocks(bname, radius: max_radius, limit: per_limit).each do |snap|
               results << snap
             end
+            Fiber.yield
           end
           results
         end

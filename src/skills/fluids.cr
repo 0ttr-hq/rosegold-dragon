@@ -112,8 +112,10 @@ module RosegoldDragon
         def self.find_source_blocks(bot, fluid : String, radius : Int32 = 48, limit : Int32 = 32) : Array(Rosegold::Vec3i)
           clean = fluid.lchop("minecraft:")
           hits = bot.find_blocks(clean, radius: radius, limit: limit)
+          Fiber.yield
           candidates = [] of SourceCandidate
-          hits.each do |snap|
+          hits.each_with_index do |snap, idx|
+            Fiber.yield if idx > 0 && (idx & 255) == 0
             if source_block?(snap.name, snap.properties, clean)
               above = bot.block_at(snap.position.up).try(&.name)
               pos = Nav::BlockPos.new(snap.position.x, snap.position.y, snap.position.z)

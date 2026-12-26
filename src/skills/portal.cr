@@ -179,8 +179,11 @@ module RosegoldDragon
         lava_pos : Nav::BlockPos,
         radius : Int32 = 12,
       ) : {Nav::BlockPos, Symbol}?
+        checked = 0
         (-radius..radius).each do |dx|
           (-radius..radius).each do |dz|
+            checked += 1
+            Fiber.yield if (checked & 255) == 0
             next if dx.abs + dz.abs < 3
             cand = Nav::BlockPos.new(lava_pos.x + dx, lava_pos.y, lava_pos.z + dz)
             [:north, :east].each do |facing|
@@ -224,7 +227,9 @@ module RosegoldDragon
 
           inv = InventoryMgr.snapshot_inventory(bot)
           nearby_obs = bot.find_blocks("obsidian", radius: 32, limit: 16)
+          Fiber.yield
           lava_sources = Fluids.find_source_blocks(bot, "lava", radius: 48, limit: 8)
+          Fiber.yield
           has_lava = !lava_sources.empty? || (memory.try(&.has?("lava_pool")) == true)
 
           chosen = choose_method(inv, nearby_obs.size, has_lava, method)

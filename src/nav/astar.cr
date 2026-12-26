@@ -154,6 +154,7 @@ module RosegoldDragon
           end
 
           expanded += 1
+          Fiber.yield if (expanded & 255) == 0
           break if expanded >= options.max_nodes
 
           cur_g = g_score[cur]

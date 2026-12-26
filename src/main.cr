@@ -182,7 +182,10 @@ module RosegoldDragon
         turns_completed = 0
 
         (1..@config.max_turns).each do |turn|
-          break unless bot.connected?
+          unless bot.connected?
+            end_reason = "disconnected"
+            break
+          end
           if (dl = @episode_deadline) && Time.instant >= dl
             end_reason = "max_minutes_reached"
             break
@@ -375,6 +378,10 @@ module RosegoldDragon
           end
         end
 
+        if !bot.connected? && end_reason == "max_turns_reached"
+          end_reason = "disconnected"
+        end
+
         refresh_world_flags(bot, milestone_norm)
         m1_stat = m1_status_hash(bot)
         completed = case milestone_norm
@@ -482,8 +489,11 @@ module RosegoldDragon
           @portal_lit = true
           @memory.set("home_portal", bot.world.name, p.position.x, p.position.y, p.position.z)
         end
+        Fiber.yield
         @nearby_obsidian = bot.find_blocks("obsidian", radius: 32, limit: 4).size >= 4
+        Fiber.yield
         @nearby_gravel = !bot.find_block("gravel", radius: 32).nil?
+        Fiber.yield
         lava_sources = Skills::Fluids.find_source_blocks(bot, "lava", radius: 48, limit: 4)
         @nearby_lava = !lava_sources.empty?
         if @nearby_lava && !@memory.has?("lava_pool")

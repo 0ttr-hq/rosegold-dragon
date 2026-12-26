@@ -74,9 +74,12 @@ module RosegoldDragon
         min_y = Math.max(world.min_y, center.y - radius)
         max_y = Math.min(world.max_y, center.y + radius)
 
+        scanned = 0
         ((center.x - radius)..(center.x + radius)).each do |x|
           (min_y..max_y).each do |y|
             ((center.z - radius)..(center.z + radius)).each do |z|
+              scanned += 1
+              Fiber.yield if (scanned & 255) == 0
               blk = world.block_name(x, y, z).try(&.lchop("minecraft:"))
               next unless blk
               case blk
@@ -112,9 +115,13 @@ module RosegoldDragon
         ) : ScanResult
           dim = bot.world.name
           bricks = bot.find_blocks("nether_bricks", radius: radius, limit: 16)
+          Fiber.yield
           spawners = bot.find_blocks("spawner", radius: radius, limit: 8)
-          bastion_hits = bot.find_blocks("polished_blackstone_bricks", radius: radius, limit: 4) +
-                         bot.find_blocks("gilded_blackstone", radius: radius, limit: 4)
+          Fiber.yield
+          bastion_hits = bot.find_blocks("polished_blackstone_bricks", radius: radius, limit: 4)
+          Fiber.yield
+          bastion_hits += bot.find_blocks("gilded_blackstone", radius: radius, limit: 4)
+          Fiber.yield
 
           fortress_pos = bricks.first?.try { |s| Nav::BlockPos.new(s.position.x, s.position.y, s.position.z) }
           bastion_pos = bastion_hits.first?.try { |s| Nav::BlockPos.new(s.position.x, s.position.y, s.position.z) }
@@ -122,6 +129,7 @@ module RosegoldDragon
 
           spawners.each do |sp|
             near_bricks = bot.find_blocks("nether_bricks", radius: 16, center: sp.position, limit: 1)
+            Fiber.yield
             unless near_bricks.empty?
               spawner_pos = Nav::BlockPos.new(sp.position.x, sp.position.y, sp.position.z)
               break

@@ -479,6 +479,7 @@ module RosegoldDragon
             bot.find_blocks(bname, radius: radius, limit: 12).each do |snap|
               results << snap
             end
+            Fiber.yield
           end
           loc = bot.location
           results.sort_by! do |snap|

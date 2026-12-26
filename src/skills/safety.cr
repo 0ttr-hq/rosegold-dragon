@@ -297,8 +297,11 @@ module RosegoldDragon
         best_col_plan : SwimEscapePlan? = nil
         best_col_cost = Int32::MAX
 
+        bfs_nodes = 0
         until queue.empty?
           cur, steps = queue.shift
+          bfs_nodes += 1
+          Fiber.yield if (bfs_nodes & 255) == 0
           next if steps >= max_radius
 
           [{1, 0}, {-1, 0}, {0, 1}, {0, -1}].each do |dx, dz|
