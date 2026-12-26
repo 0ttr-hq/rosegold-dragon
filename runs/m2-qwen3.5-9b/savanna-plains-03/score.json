@@ -8,23 +8,24 @@
     "alive_at_end": true
   },
   "metrics": {
-    "events_total": 246,
-    "turns": 78,
-    "llm_calls": 78,
-    "tool_calls": 78,
+    "events_total": 153,
+    "turns": 50,
+    "llm_calls": 50,
+    "tool_calls": 50,
     "errors": 0,
-    "deaths": 11,
-    "max_snapshot_tokens": 831,
-    "avg_llm_latency_ms": 5685.41,
-    "prompt_tokens_total": 143829,
-    "completion_tokens_total": 3442,
-    "highest_stage": "S1",
+    "deaths": 0,
+    "max_snapshot_tokens": 703,
+    "avg_llm_latency_ms": 5812.2,
+    "prompt_tokens_total": 87173,
+    "completion_tokens_total": 2620,
+    "highest_stage": "S2",
     "stage_first_ticks": {
-      "S0": 30,
-      "S1": 28241
+      "S0": 31,
+      "S1": 3738,
+      "S2": 25248
     },
     "max_blaze_rods": 0,
-    "ladder_followed": 74,
-    "ladder_total": 78
+    "ladder_followed": 50,
+    "ladder_total": 50
   }
 }

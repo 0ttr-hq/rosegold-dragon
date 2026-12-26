@@ -30,7 +30,7 @@ See [docs/architecture.md](docs/architecture.md) for the full planner-executor c
 | --- | --- | --- | --- |
 | M0 | **Done** | 100% | 2 turns, A* nav + gather oak_log |
 | M1 | **Done** | 80% (4/5 seeds) | Stone tools, furnace, food, shelter before Night 1 |
-| M2 | Implemented, failing | 0% (0/5 seeds) | First benchmark 2026-12-26: no seed got past stage S1. See `runs/m2-qwen3.5-9b/SUMMARY.md` |
+| M2 | Implemented, failing | 0% (0/5 seeds) | Latest benchmark 2026-12-26 (24 minute limit): furthest stage S3 (portal), no seed entered the Nether. See `runs/m2-qwen3.5-9b/SUMMARY.md` |
 | M3 | Planned | - | Stronghold and End Portal |
 | M4 | Planned | - | Ender Dragon fight |
 
@@ -40,7 +40,7 @@ Running on vanservium (RTX 2080 Ti) with `Qwen3.5-9B-Q4_K_M` via Magnitude, aver
 
 - **M0 (Harness and Baseline):** ✅ Single-version `rosegold/26.1` build, isolated Docker evaluation harness, JSONL trace logger, bounded `<= 2000`-token snapshot encoder, strict JSON planner, automated grader, and end-to-end verification that an LLM moves the bot and gathers at least 4 `oak_log` blocks.
 - **M1 (Overworld Early Game):** ✅ 3D A* pathfinding, hazard reflexes, crafting table and furnace workflows, stone tools, food gathering, and first-night survival. 80% pass rate across 5 fixed seeds.
-- **M2 (Nether Progression):** Branch mining, bucket fluid collection, portal casting/repair, Nether tunneling, fortress scanning, shield and blaze combat, Crystal grader (`rosegold-dragon-grade`), and 5-seed benchmark script (`scripts/run-m2-benchmark.sh`). Implemented. First 5-seed benchmark scored 0/5; the Nether skills have not yet run in a live game.
+- **M2 (Nether Progression):** Branch mining, bucket fluid collection, portal casting/repair, Nether tunneling, fortress scanning, shield and blaze combat, Crystal grader (`rosegold-dragon-grade`), and 5-seed benchmark script (`scripts/run-m2-benchmark.sh`). Implemented. The latest 5-seed benchmark scored 0/5; the portal, Nether, and blaze skills have not yet completed in a live game.
 - **M3 (Stronghold and End Portal):** Eye of Ender crafting, two-point stronghold triangulation, safe descent, and End Portal activation.
 - **M4 (Ender Dragon and Held-Out Eval):** End crystal destruction, dragon combat loop, full fresh-world runs, and final evaluation on freshly generated held-out random seeds.
 

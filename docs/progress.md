@@ -1,5 +1,18 @@
 # Progress Log
 
+## 2026-12-26: M2 live results after rounds 2 and 3, and the seed fix
+
+- Seed bug: `scripts/run-m2-benchmark.sh` and `harness/docker-compose.yml` set `LEVEL_SEED`, which the `itzg/minecraft-server` image ignores. `server.properties` had an empty `level-seed=`, so every Docker run so far used a random world. Both files now set `SEED`, and `level-seed=1001` and `level-seed=2048` were confirmed inside the running containers. The first M2 benchmark and the round 2 run below were therefore on random worlds, not the fixed seeds. The M1 results used native server mode, which writes `level-seed` directly.
+- Round 2 live run (commit `710c7e0`, random worlds, stopped by hand after 38 minutes): 0/5. Every seed finished the stone kit within 13 turns, four seeds smelted iron, and three reached S2. All 7 deaths in the server logs were drowning. Two seeds then looped on `gather_blocks` for `stick` or `coal`. These findings are the evidence for round 3.
+- Round 3 live run (commit `123e2ec` plus the seed fix, fixed seeds, 5 in parallel, 24 minute limit per seed): **0/5 passed**. Stages reached: S1, S1, S2, S3, S3. No seed entered the Nether. The grader counted 3 deaths on forest-plains-01 and 1 on taiga-forest-04. The server logs, read 18 minutes into the run, showed no drowning deaths: 2 deaths to a zombie on forest-plains-01 and 1 to a drowned mob on taiga-forest-04. Results are in `runs/m2-qwen3.5-9b/`.
+- What stopped each seed in the round 3 run:
+  - taiga-forest-04 reached S3 by turn 18, then `build_portal` failed 15 times (13 with `reason=lava_collect_failed`, 2 failing to fill the water bucket), and `gather_blocks` for `water` failed 8 times. The bot then died and went back to S0.
+  - mixed-biome-05 reached S3 near the end of the run. 28 of its 59 turns were `wait_or_unstuck`, recommended by the ladder at night while the bot held an iron pickaxe.
+  - savanna-plains-03 spent 26 of its 50 turns on `wait_or_unstuck`, recommended at night in S1 while it held a stone pickaxe and 6 iron ingots.
+  - hills-coast-02 made 34 failed `move_to` calls to the same target, (17, 64, -21), alternating with `wait_or_unstuck`, while the ladder recommended `mine_ore`.
+  - forest-plains-01 died 3 times, and `build_shelter` failed 7 times.
+- The fluid collection, portal, Nether, and blaze skills have still not completed once in a live game. The 24 minute limit is well under the 90 minute default, so this run does not show what a full-length run would reach.
+
 ## 2026-12-26: M2 drowning, intermediates, and stage regression fixes (round 3)
 
 Offline fixes targeting the round 2 live M2 benchmark failures observed in the first 17 minutes of `runs/m2-benchmark-20261226T074918Z/` (no live rerun performed in this pass):
