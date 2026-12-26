@@ -24,6 +24,7 @@ require "./brain/memory"
 require "./brain/explore_spiral"
 require "./brain/progress_m2"
 require "./brain/snapshot"
+require "./brain/move_guard"
 require "./brain/client"
 require "./brain/planner"
 
@@ -183,6 +184,7 @@ module RosegoldDragon
           refresh_world_flags(bot, milestone_norm)
 
           eval_m2 : Brain::ProgressM2::Evaluation? = nil
+          other_entities = [] of Brain::NearbyEntity
           if milestone_norm == "M2"
             eval_m2 = evaluate_m2(bot)
             if @current_stage == eval_m2.stage
@@ -191,6 +193,7 @@ module RosegoldDragon
               @current_stage = eval_m2.stage
               @turns_in_stage = 0
             end
+            other_entities = collect_m2_other_entities(bot)
             snapshot = Brain::SnapshotBuilder.from_bot_m2(
               bot,
               tick: @tick_counter,
@@ -258,7 +261,13 @@ module RosegoldDragon
             reason:            tool_call.reason,
           })
 
-          exec = execute_tool(bot, tool_call)
+          exec = execute_tool(
+            bot,
+            tool_call,
+            snapshot: snapshot,
+            recommended: eval_m2.try(&.recommended),
+            other_entities: other_entities,
+          )
           refresh_world_flags(bot, milestone_norm)
 
           if milestone_norm == "M2"
@@ -647,13 +656,53 @@ module RosegoldDragon
         @in_shelter
     end
 
-    private def execute_tool(bot : Rosegold::Bot, call : Brain::ToolCall) : ToolExecution
+    private def collect_m2_other_entities(bot : Rosegold::Bot) : Array(Brain::NearbyEntity)
+      result = [] of Brain::NearbyEntity
+      return result unless bot.connected?
+
+      loc = bot.location
+      dim = bot.world.name
+      scan_radius = dim.lchop("minecraft:") == "the_nether" ? Brain::SnapshotBuilder::M2_ENTITY_SCAN_RADIUS : Brain::SnapshotBuilder::ENTITY_SCAN_RADIUS
+      bot.entities.each do |ent|
+        etype = ent.type || "unknown"
+        clean = etype.lchop("minecraft:").downcase
+        next if Brain::SnapshotBuilder::THREAT_ENTITY_TYPES.includes?(clean)
+        dx = ent.position.x - loc.x
+        dy = ent.position.y - loc.y
+        dz = ent.position.z - loc.z
+        dist = Math.sqrt(dx * dx + dy * dy + dz * dz)
+        next if dist > scan_radius
+        result << Brain::NearbyEntity.new(
+          id: ent.id.to_i64,
+          type: etype,
+          x: ent.position.x.round(2),
+          y: ent.position.y.round(2),
+          z: ent.position.z.round(2),
+          dist: dist.round(2),
+        )
+      end
+      result
+    end
+
+    private def execute_tool(
+      bot : Rosegold::Bot,
+      call : Brain::ToolCall,
+      snapshot : Brain::StateSnapshot? = nil,
+      recommended : String? = nil,
+      other_entities : Array(Brain::NearbyEntity) = [] of Brain::NearbyEntity,
+    ) : ToolExecution
       is_m2 = @config.milestone.strip.upcase == "M2"
       case call.tool
       when "move_to"
         x = call.args["x"].as_f
         y = call.args["y"].as_f
         z = call.args["z"].as_f
+        if is_m2 && snapshot && recommended
+          guard = Brain::MoveGuard.validate(x, y, z, snapshot, recommended, other_entities)
+          unless guard.allowed
+            return Brain::MoveGuard.reject_execution(x, y, z, guard.reason || "invalid target", recommended)
+          end
+        end
         exec = execute_move_to(bot, x, y, z)
         if is_m2 && (death_wp = @memory.get("death")) && death_wp.dimension == bot.world.name.lchop("minecraft:")
           dist_to_death = Math.sqrt((x - death_wp.x)**2 + (y - death_wp.y)**2 + (z - death_wp.z)**2)
