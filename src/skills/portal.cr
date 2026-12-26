@@ -180,24 +180,30 @@ module RosegoldDragon
         radius : Int32 = 12,
       ) : {Nav::BlockPos, Symbol}?
         checked = 0
-        (-radius..radius).each do |dx|
-          (-radius..radius).each do |dz|
-            checked += 1
-            Fiber.yield if (checked & 255) == 0
-            next if dx.abs + dz.abs < 3
-            cand = Nav::BlockPos.new(lava_pos.x + dx, lava_pos.y, lava_pos.z + dz)
-            [:north, :east].each do |facing|
-              right, _back = basis_for(facing)
-              rx, rz = right
-              ok = (0..3).all? do |u|
-                floor = Nav::BlockPos.new(cand.x + u * rx, cand.y - 1, cand.z + u * rz)
-                next false unless world.solid?(floor) && !Nav::Hazards.hazard?(world.block_name(floor))
-                (0..4).all? do |v|
-                  cell = Nav::BlockPos.new(cand.x + u * rx, cand.y + v, cand.z + u * rz)
-                  world.passable?(cell) && !Nav::Hazards.hazard?(world.block_name(cell))
+        # Search at multiple y levels around the lava: caves may have floors
+        # at different heights than the lava source itself.
+        y_offsets = [0, 1, 2, -1, 3, -2, 4, -3, -4, 5, 6, 7, 8]
+        y_offsets.each do |dy|
+          y = lava_pos.y + dy
+          (-radius..radius).each do |dx|
+            (-radius..radius).each do |dz|
+              checked += 1
+              Fiber.yield if (checked & 255) == 0
+              next if dx.abs + dz.abs < 3
+              cand = Nav::BlockPos.new(lava_pos.x + dx, y, lava_pos.z + dz)
+              [:north, :east].each do |facing|
+                right, _back = basis_for(facing)
+                rx, rz = right
+                ok = (0..3).all? do |u|
+                  floor = Nav::BlockPos.new(cand.x + u * rx, cand.y - 1, cand.z + u * rz)
+                  next false unless world.solid?(floor) && !Nav::Hazards.hazard?(world.block_name(floor))
+                  (0..4).all? do |v|
+                    cell = Nav::BlockPos.new(cand.x + u * rx, cand.y + v, cand.z + u * rz)
+                    world.passable?(cell) && !Nav::Hazards.hazard?(world.block_name(cell))
+                  end
                 end
+                return {cand, facing} if ok
               end
-              return {cand, facing} if ok
             end
           end
         end
@@ -275,6 +281,24 @@ module RosegoldDragon
 
           anchor, facing = anchor_and_facing
           portal_plan = plan(world, anchor, facing)
+
+          # Navigate to the portal site before building, especially important
+          # when the site is underground near lava.
+          anchor_vec = Rosegold::Vec3i.new(anchor.x, anchor.y, anchor.z)
+          if (anchor_vec.centered_3d - bot.location).length > 8.0
+            profile = Nav::Hazards.profile(bot.world.name)
+            nav_goal = Nav::BlockPos.new(anchor.x, anchor.y, anchor.z)
+            nav_opts = Nav::PathOptions.new(
+              allow_dig: true,
+              allow_bridge: true,
+              allow_pillar: false,
+              max_nodes: 12000,
+              max_radius: 64,
+              goal_tolerance: 4,
+              hazard_profile: profile,
+            )
+            Nav::Executor.navigate_to(bot, nav_goal, trace, nav_opts)
+          end
 
           # 1. Build backing wall.
           portal_plan.steps.each do |step|

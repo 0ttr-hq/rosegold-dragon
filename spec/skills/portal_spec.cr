@@ -94,5 +94,25 @@ describe RosegoldDragon::Skills::Portal do
       site = RosegoldDragon::Skills::Portal.find_cast_site(world, RosegoldDragon::Nav::BlockPos.new(0, 64, 0), radius: 8)
       site.should_not be_nil
     end
+
+    it "finds a site at a different y level than the lava source" do
+      # Lava at y=47 in a cave, floor at y=50 (3 blocks above lava)
+      world = RosegoldDragon::Nav::InMemoryWorldView.new(ground_y: -1)
+      world.set(0, 47, 0, "lava")
+      # Build a floor at y=49 (3 above lava) with 5 blocks of air above
+      (3..6).each do |dx|
+        world.set(dx, 49, 5, "stone") # floor
+      end
+      site = RosegoldDragon::Skills::Portal.find_cast_site(
+        world,
+        RosegoldDragon::Nav::BlockPos.new(0, 47, 0),
+        radius: 8,
+      )
+      site.should_not be_nil
+      if s = site
+        anchor, _facing = s
+        anchor.y.should eq(50) # floor y + 1
+      end
+    end
   end
 end
