@@ -133,4 +133,84 @@ describe RosegoldDragon::Skills::Safety do
       sz.should be_close(3.0, 1e-6)
     end
   end
+
+  describe ".plan_swim_escape" do
+    it "returns AlreadyDry when head block is breathable air" do
+      world = RosegoldDragon::Nav::InMemoryWorldView.new(ground_y: 63)
+      feet = RosegoldDragon::Nav::BlockPos.new(0, 64, 0)
+      plan = RosegoldDragon::Skills::Safety.plan_swim_escape(world, feet)
+      plan.kind.should eq(RosegoldDragon::Skills::Safety::SwimEscapeKind::AlreadyDry)
+    end
+
+    it "returns SwimUpOpen when water column opens directly to air" do
+      world = RosegoldDragon::Nav::InMemoryWorldView.new(ground_y: 58)
+      world.fill(-2, 59, -2, 2, 62, 2, "water")
+      feet = RosegoldDragon::Nav::BlockPos.new(0, 59, 0)
+      plan = RosegoldDragon::Skills::Safety.plan_swim_escape(world, feet)
+      plan.kind.should eq(RosegoldDragon::Skills::Safety::SwimEscapeKind::SwimUpOpen)
+      plan.air_y.should eq(63)
+    end
+
+    it "chooses MoveToAirColumn around an overhang while ignoring walled-off columns" do
+      world = RosegoldDragon::Nav::InMemoryWorldView.new(ground_y: 58)
+      world.fill(-4, 59, -4, 4, 62, 4, "water")
+      # Solid overhang directly above (0, 59, 0), open air column at (2, 63, 0).
+      world.fill(-1, 63, -2, 1, 63, 2, "stone")
+      # Wall off x=-1 so the bot cannot swim west.
+      world.fill(-1, 59, -2, -1, 62, 2, "stone")
+
+      feet = RosegoldDragon::Nav::BlockPos.new(0, 59, 0)
+      plan = RosegoldDragon::Skills::Safety.plan_swim_escape(world, feet)
+      plan.kind.should eq(RosegoldDragon::Skills::Safety::SwimEscapeKind::MoveToAirColumn)
+      target = plan.target.not_nil!
+      target.x.should eq(2)
+      plan.air_y.should eq(63)
+    end
+
+    it "chooses DigCeiling through a 1-block or 2-block breakable roof without lava" do
+      world = RosegoldDragon::Nav::InMemoryWorldView.new(ground_y: 63)
+      world.fill(-1, 60, -1, 1, 61, 1, "stone")
+      world.set(0, 60, 0, "water")
+      world.set(0, 61, 0, "water")
+      world.set(0, 62, 0, "stone")
+      world.set(0, 63, 0, "dirt")
+      feet = RosegoldDragon::Nav::BlockPos.new(0, 60, 0)
+
+      plan2 = RosegoldDragon::Skills::Safety.plan_swim_escape(world, feet)
+      plan2.kind.should eq(RosegoldDragon::Skills::Safety::SwimEscapeKind::DigCeiling)
+      plan2.dig_targets.should eq([
+        RosegoldDragon::Nav::BlockPos.new(0, 62, 0),
+        RosegoldDragon::Nav::BlockPos.new(0, 63, 0),
+      ])
+      plan2.air_y.should eq(64)
+
+      world.set(0, 63, 0, "air")
+      plan1 = RosegoldDragon::Skills::Safety.plan_swim_escape(world, feet)
+      plan1.kind.should eq(RosegoldDragon::Skills::Safety::SwimEscapeKind::DigCeiling)
+      plan1.dig_targets.should eq([RosegoldDragon::Nav::BlockPos.new(0, 62, 0)])
+      plan1.air_y.should eq(63)
+    end
+
+    it "chooses DigAirPocket sideways when trapped under thick ceiling or urgent_pocket is true" do
+      world = RosegoldDragon::Nav::InMemoryWorldView.new(ground_y: 63)
+      # Flooded 1x2 shaft buried in stone with solid ceiling above.
+      world.set(0, 50, 0, "water")
+      world.set(0, 51, 0, "water")
+      feet = RosegoldDragon::Nav::BlockPos.new(0, 50, 0)
+
+      plan = RosegoldDragon::Skills::Safety.plan_swim_escape(world, feet)
+      plan.kind.should eq(RosegoldDragon::Skills::Safety::SwimEscapeKind::DigAirPocket)
+      plan.target.should_not be_nil
+      plan.seal_pos.should_not be_nil
+      plan.dig_targets.size.should eq(4)
+
+      # Urgent pocket prefers sideways pocket over a deep open climb.
+      deep = RosegoldDragon::Nav::InMemoryWorldView.new(ground_y: 63)
+      deep.fill(0, 50, 0, 0, 59, 0, "water")
+      deep.fill(0, 60, 0, 0, 64, 0, "air")
+      urgent = RosegoldDragon::Skills::Safety.plan_swim_escape(deep, feet, urgent_pocket: true)
+      urgent.kind.should eq(RosegoldDragon::Skills::Safety::SwimEscapeKind::DigAirPocket)
+      urgent.seal_pos.should_not be_nil
+    end
+  end
 end

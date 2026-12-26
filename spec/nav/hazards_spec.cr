@@ -95,4 +95,34 @@ describe RosegoldDragon::Nav::Hazards do
     RosegoldDragon::Nav::Hazards.near_deep_drop?(world, RosegoldDragon::Nav::BlockPos.new(5, 61, 0), 3).should be_true
     RosegoldDragon::Nav::Hazards.step_cost_multiplier(world, RosegoldDragon::Nav::BlockPos.new(5, 61, 0), profile).should eq(3.0)
   end
+
+  it "computes water depth and applies overworld deep-water cost penalties" do
+    overworld = RosegoldDragon::Nav::Hazards.profile("minecraft:overworld")
+    overworld.deep_water_cost_multiplier.should eq(6.0)
+
+    world = RosegoldDragon::Nav::InMemoryWorldView.new(ground_y: 60)
+    RosegoldDragon::Nav::Hazards.water_depth(world, RosegoldDragon::Nav::BlockPos.new(0, 61, 0)).should eq(0)
+
+    # 1-block shallow puddle stays multiplier 1.0.
+    world.set(1, 61, 0, "water")
+    RosegoldDragon::Nav::Hazards.water_depth(world, RosegoldDragon::Nav::BlockPos.new(1, 61, 0)).should eq(1)
+    RosegoldDragon::Nav::Hazards.step_cost_multiplier(world, RosegoldDragon::Nav::BlockPos.new(1, 61, 0), overworld).should eq(1.0)
+
+    # 2-block deep water applies 6x when head is dry and 12x when head is submerged.
+    world.set(2, 61, 0, "water")
+    world.set(2, 62, 0, "water")
+    RosegoldDragon::Nav::Hazards.water_depth(world, RosegoldDragon::Nav::BlockPos.new(2, 62, 0)).should eq(2)
+    RosegoldDragon::Nav::Hazards.step_cost_multiplier(world, RosegoldDragon::Nav::BlockPos.new(2, 62, 0), overworld).should eq(6.0)
+    RosegoldDragon::Nav::Hazards.step_cost_multiplier(world, RosegoldDragon::Nav::BlockPos.new(2, 61, 0), overworld).should eq(12.0)
+  end
+
+  it "rejects digging adjacent to water on all six faces in safe_to_dig?" do
+    target = RosegoldDragon::Nav::BlockPos.new(0, 65, 0)
+    RosegoldDragon::Nav::Hazards::SIX_FACE_OFFSETS.each do |dx, dy, dz|
+      world = RosegoldDragon::Nav::InMemoryWorldView.new(ground_y: 63)
+      world.set(target, "stone")
+      world.set(target.plus(dx, dy, dz), "water")
+      RosegoldDragon::Nav::Hazards.safe_to_dig?(world, target).should be_false
+    end
+  end
 end

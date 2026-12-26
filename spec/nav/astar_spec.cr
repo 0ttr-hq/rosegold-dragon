@@ -214,4 +214,76 @@ describe RosegoldDragon::Nav::AStar do
     path.not_nil!.any? { |s| s.move == RosegoldDragon::Nav::MoveKind::Swim }.should be_true
     path.not_nil!.last.pos.should eq(goal)
   end
+
+  it "routes around deep water with overworld profile when a dry detour is cheaper" do
+    world = RosegoldDragon::Nav::InMemoryWorldView.new(ground_y: 63)
+    # 2-block deep water channel across x=3..4, z=-2..2 with dry detour at z=3.
+    world.fill(3, 62, -2, 4, 63, 2, "water")
+
+    start = RosegoldDragon::Nav::BlockPos.new(1, 64, 0)
+    goal = RosegoldDragon::Nav::BlockPos.new(6, 64, 0)
+    opts = RosegoldDragon::Nav::PathOptions.new(
+      allow_dig: false,
+      allow_bridge: false,
+      allow_pillar: false,
+      max_radius: 10,
+      goal_tolerance: 0,
+      hazard_profile: RosegoldDragon::Nav::Hazards.profile("overworld"),
+    )
+
+    path = RosegoldDragon::Nav::AStar.find_path(world, start, goal, opts)
+    path.should_not be_nil
+    path.not_nil!.any? { |s| world.water?(s.pos) }.should be_false
+  end
+
+  it "never ends a path with the head under water" do
+    world = RosegoldDragon::Nav::InMemoryWorldView.new(ground_y: 60)
+    world.fill(1, 61, -2, 5, 63, 2, "water")
+    start = RosegoldDragon::Nav::BlockPos.new(0, 61, 0)
+    goal = RosegoldDragon::Nav::BlockPos.new(3, 61, 0)
+
+    path = RosegoldDragon::Nav::AStar.find_path(
+      world,
+      start,
+      goal,
+      RosegoldDragon::Nav::PathOptions.new(allow_dig: false, allow_bridge: false, allow_pillar: false, goal_tolerance: 0),
+    )
+    path.should be_nil
+  end
+
+  it "enforces max_water_depth in A* while allowing 1-block shallow water" do
+    world_shallow = RosegoldDragon::Nav::InMemoryWorldView.new(ground_y: 62)
+    world_shallow.fill(2, 63, -4, 3, 63, 4, "water")
+    world_shallow.set(0, 63, 0, "stone")
+    world_shallow.set(1, 63, 0, "stone")
+    world_shallow.set(4, 63, 0, "stone")
+    world_shallow.set(5, 63, 0, "stone")
+    opts = RosegoldDragon::Nav::PathOptions.new(
+      allow_dig: false,
+      allow_bridge: false,
+      allow_pillar: false,
+      max_radius: 8,
+      goal_tolerance: 0,
+      max_water_depth: 1,
+    )
+    shallow_path = RosegoldDragon::Nav::AStar.find_path(
+      world_shallow,
+      RosegoldDragon::Nav::BlockPos.new(0, 64, 0),
+      RosegoldDragon::Nav::BlockPos.new(5, 64, 0),
+      opts,
+    )
+    shallow_path.should_not be_nil
+
+    world_deep = RosegoldDragon::Nav::InMemoryWorldView.new(ground_y: 61)
+    world_deep.fill(2, 62, -10, 3, 63, 10, "water")
+    world_deep.fill(-2, 62, -10, 1, 63, 10, "stone")
+    world_deep.fill(4, 62, -10, 8, 63, 10, "stone")
+    deep_path = RosegoldDragon::Nav::AStar.find_path(
+      world_deep,
+      RosegoldDragon::Nav::BlockPos.new(0, 64, 0),
+      RosegoldDragon::Nav::BlockPos.new(5, 64, 0),
+      opts,
+    )
+    deep_path.should be_nil
+  end
 end

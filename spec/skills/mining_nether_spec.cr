@@ -111,4 +111,59 @@ describe "M2 Mining, Fluids, Nether, Blaze, and Crafting helpers" do
     RosegoldDragon::Skills::InventoryMgr.best_disposable_scaffold(inv_cobble_only, reserve_cobble: 8).should be_nil
     RosegoldDragon::Skills::InventoryMgr.best_disposable_scaffold(inv_cobble_only, reserve_cobble: 7).should eq("cobblestone")
   end
+
+  it "rejects water on all six faces in Mining.peek_dig and staircase_step_safe?" do
+    target = RosegoldDragon::Nav::BlockPos.new(5, 20, 5)
+    RosegoldDragon::Skills::Mining::FACE_OFFSETS.each do |dx, dy, dz|
+      world = RosegoldDragon::Nav::InMemoryWorldView.new(ground_y: 63)
+      world.set(target, "iron_ore")
+      world.set(target.plus(dx, dy, dz), "water")
+      res = RosegoldDragon::Skills::Mining.peek_dig(world, target)
+      res.safe.should be_false
+      res.hazard_block.should eq("water")
+    end
+
+    feet = RosegoldDragon::Nav::BlockPos.new(0, 64, 0)
+    w_water_cell = RosegoldDragon::Nav::InMemoryWorldView.new(ground_y: 63)
+    w_water_cell.set(1, 64, 0, "water")
+    RosegoldDragon::Skills::Mining.staircase_step_safe?(w_water_cell, feet, 1, 0).should be_false
+
+    w_water_floor = RosegoldDragon::Nav::InMemoryWorldView.new(ground_y: 63)
+    w_water_floor.set(1, 62, 0, "water")
+    RosegoldDragon::Skills::Mining.staircase_step_safe?(w_water_floor, feet, 1, 0).should be_false
+
+    w_water_ceil = RosegoldDragon::Nav::InMemoryWorldView.new(ground_y: 63)
+    w_water_ceil.set(1, 66, 0, "water")
+    RosegoldDragon::Skills::Mining.staircase_step_safe?(w_water_ceil, feet, 1, 0).should be_false
+
+    RosegoldDragon::Skills::Mining.safe_collected_count(6, 0).should eq(0)
+    RosegoldDragon::Skills::Mining.safe_collected_count(2, 7).should eq(5)
+  end
+
+  it "resolves stick/planks, wood deficits, duplicate stations, mixed planks, and smelt fuel" do
+    RosegoldDragon::Skills::Craft.resolve_item_name("sticks", {} of String => Int32).should eq("stick")
+    RosegoldDragon::Skills::Craft.resolve_item_name("planks", {"birch_log" => 1}).should eq("birch_planks")
+    RosegoldDragon::Skills::Craft.pattern_for("stick", {"oak_planks" => 2}).should_not be_nil
+    RosegoldDragon::Skills::Craft.pattern_for("planks", {"oak_log" => 1}).should_not be_nil
+
+    RosegoldDragon::Skills::Craft.logs_needed_for("iron_pickaxe", 1, {"iron_ingot" => 3}).should eq(1)
+    RosegoldDragon::Skills::Craft.logs_needed_for("iron_pickaxe", 1, {"iron_ingot" => 3, "oak_planks" => 2}).should eq(0)
+    RosegoldDragon::Skills::Craft.logs_needed_for("shield", 1, {"iron_ingot" => 1, "oak_planks" => 4}).should eq(1)
+    RosegoldDragon::Skills::Craft.logs_needed_for("iron_pickaxe", 1, {"iron_ingot" => 3, "stick" => 2}, needs_table_wood: true).should eq(1)
+
+    RosegoldDragon::Skills::Craft.duplicate_station_held?("crafting_table", {"crafting_table" => 1}).should be_true
+    RosegoldDragon::Skills::Craft.duplicate_station_held?("furnace", {"furnace" => 1}).should be_true
+    RosegoldDragon::Skills::Craft.duplicate_station_held?("furnace", {"crafting_table" => 1}).should be_false
+
+    mixed_missing = RosegoldDragon::Skills::Craft.missing_ingredients("crafting_table", 1, {"oak_planks" => 2, "birch_planks" => 2})
+    mixed_missing.empty?.should be_true
+
+    RosegoldDragon::Skills::Smelt.has_fuel?({} of String => Int32).should be_false
+    RosegoldDragon::Skills::Smelt.has_fuel?({"stick" => 1}).should be_false
+    RosegoldDragon::Skills::Smelt.has_fuel?({"stick" => 2}).should be_true
+    RosegoldDragon::Skills::Smelt.has_fuel?({"coal" => 1}).should be_true
+    RosegoldDragon::Skills::Smelt.has_fuel?({"oak_log" => 1}).should be_true
+    RosegoldDragon::Skills::Smelt.has_fuel?({"birch_planks" => 1}).should be_true
+    RosegoldDragon::Skills::Smelt.pick_fuel({"stick" => 1}, "stick").should be_nil
+  end
 end

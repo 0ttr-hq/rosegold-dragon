@@ -321,4 +321,135 @@ describe RosegoldDragon::Brain::ProgressM2 do
     s2_res = RosegoldDragon::Brain::ProgressM2.evaluate(s2_inv, "minecraft:overworld", mem)
     s2_res.recommended.should eq("gather_blocks {\"name\": \"cobblestone\", \"count\": 26}")
   end
+
+  it "checks wood/stick prerequisites before crafting and fuel before smelting" do
+    mem = RosegoldDragon::Brain::Memory.new
+
+    no_sticks = base_m2_inv.merge({"iron_ingot" => 7})
+    res_pick = RosegoldDragon::Brain::ProgressM2.evaluate(no_sticks, "minecraft:overworld", mem)
+    res_pick.stage.should eq(RosegoldDragon::Brain::ProgressM2::Stage::S2Kit)
+    res_pick.recommended.should eq("gather_blocks {\"name\": \"log\", \"count\": 4}")
+
+    with_planks = no_sticks.merge({"oak_planks" => 2})
+    res_pick_ok = RosegoldDragon::Brain::ProgressM2.evaluate(with_planks, "minecraft:overworld", mem)
+    res_pick_ok.recommended.should eq("craft_item {\"item\": \"iron_pickaxe\"}")
+
+    shield_short = base_m2_inv.merge({"iron_pickaxe" => 1, "bucket" => 1, "flint_and_steel" => 1, "iron_ingot" => 1, "oak_planks" => 3})
+    res_shield = RosegoldDragon::Brain::ProgressM2.evaluate(shield_short, "minecraft:overworld", mem)
+    res_shield.recommended.should eq("gather_blocks {\"name\": \"log\", \"count\": 4}")
+
+    no_fuel_smelt = base_m2_inv.merge({"raw_iron" => 7})
+    res_no_fuel = RosegoldDragon::Brain::ProgressM2.evaluate(no_fuel_smelt, "minecraft:overworld", mem)
+    res_no_fuel.stage.should eq(RosegoldDragon::Brain::ProgressM2::Stage::S1Iron)
+    res_no_fuel.recommended.should eq("gather_blocks {\"name\": \"log\", \"count\": 4}")
+
+    with_log_fuel = no_fuel_smelt.merge({"oak_log" => 1})
+    res_log_fuel = RosegoldDragon::Brain::ProgressM2.evaluate(with_log_fuel, "minecraft:overworld", mem)
+    res_log_fuel.recommended.should contain("smelt_item")
+
+    with_plank_fuel = no_fuel_smelt.merge({"spruce_planks" => 2})
+    res_plank_fuel = RosegoldDragon::Brain::ProgressM2.evaluate(with_plank_fuel, "minecraft:overworld", mem)
+    res_plank_fuel.recommended.should contain("smelt_item")
+  end
+
+  it "does not regress to S0 for missing stations once S0 is passed in a life" do
+    mem = RosegoldDragon::Brain::Memory.new
+    passed_flags = RosegoldDragon::Brain::ProgressM2::Flags.new(passed_s0: true)
+
+    no_stations_with_mats = {
+      "stone_pickaxe" => 1,
+      "stone_sword"   => 1,
+      "oak_log"       => 1,
+      "cobblestone"   => 8,
+      "raw_iron"      => 7,
+      "coal"          => 2,
+    }
+    res_s1 = RosegoldDragon::Brain::ProgressM2.evaluate(no_stations_with_mats, "minecraft:overworld", mem, passed_flags)
+    res_s1.stage.should eq(RosegoldDragon::Brain::ProgressM2::Stage::S1Iron)
+    res_s1.recommended.should contain("smelt_item")
+
+    no_furnace_low_cobble = {
+      "stone_pickaxe" => 1,
+      "stone_sword"   => 1,
+      "raw_iron"      => 7,
+      "coal"          => 2,
+      "cobblestone"   => 3,
+    }
+    res_sub = RosegoldDragon::Brain::ProgressM2.evaluate(no_furnace_low_cobble, "minecraft:overworld", mem, passed_flags)
+    res_sub.stage.should eq(RosegoldDragon::Brain::ProgressM2::Stage::S1Iron)
+    res_sub.recommended.should contain("gather_blocks")
+    res_sub.recommended.should contain("cobblestone")
+
+    no_table_s2 = {
+      "stone_pickaxe" => 1,
+      "stone_sword"   => 1,
+      "iron_ingot"    => 7,
+      "stick"         => 2,
+    }
+    res_s2 = RosegoldDragon::Brain::ProgressM2.evaluate(no_table_s2, "minecraft:overworld", mem, passed_flags)
+    res_s2.stage.should eq(RosegoldDragon::Brain::ProgressM2::Stage::S2Kit)
+    res_s2.recommended.should eq("gather_blocks {\"name\": \"log\", \"count\": 4}")
+
+    lost_sword = {"stone_pickaxe" => 1, "crafting_table" => 1, "furnace" => 1}
+    res_lost = RosegoldDragon::Brain::ProgressM2.evaluate(lost_sword, "minecraft:overworld", mem, passed_flags)
+    res_lost.stage.should eq(RosegoldDragon::Brain::ProgressM2::Stage::S0BaseKit)
+  end
+
+  it "skips and clears death recovery on drowning or hazardous death waypoints" do
+    world = RosegoldDragon::Nav::InMemoryWorldView.new(ground_y: 60)
+    dry = RosegoldDragon::Nav::BlockPos.new(0, 61, 0)
+    RosegoldDragon::Brain::ProgressM2.death_waypoint_hazardous?(world, dry).should be_false
+
+    world.set(1, 61, 0, "water")
+    RosegoldDragon::Brain::ProgressM2.death_waypoint_hazardous?(world, RosegoldDragon::Nav::BlockPos.new(1, 61, 0)).should be_true
+
+    world.set(2, 62, 0, "water")
+    RosegoldDragon::Brain::ProgressM2.death_waypoint_hazardous?(world, RosegoldDragon::Nav::BlockPos.new(2, 61, 0)).should be_true
+
+    world.set(3, 61, 0, "lava")
+    RosegoldDragon::Brain::ProgressM2.death_waypoint_hazardous?(world, RosegoldDragon::Nav::BlockPos.new(3, 61, 0)).should be_true
+
+    mem1 = RosegoldDragon::Brain::Memory.new
+    mem1.set("death", "overworld", 10, 60, 10)
+    drown_flags = RosegoldDragon::Brain::ProgressM2::Flags.new(
+      death_distance: 20.0,
+      death_age_seconds: 30,
+      death_cause_drowning: true,
+    )
+    res_drown = RosegoldDragon::Brain::ProgressM2.evaluate({} of String => Int32, "minecraft:overworld", mem1, drown_flags)
+    res_drown.recommended.should_not contain("move_to")
+    mem1.has?("death").should be_false
+
+    mem2 = RosegoldDragon::Brain::Memory.new
+    mem2.set("death", "overworld", 10, 60, 10)
+    haz_flags = RosegoldDragon::Brain::ProgressM2::Flags.new(
+      death_distance: 20.0,
+      death_age_seconds: 30,
+      death_waypoint_hazardous: true,
+    )
+    res_haz = RosegoldDragon::Brain::ProgressM2.evaluate({} of String => Int32, "minecraft:overworld", mem2, haz_flags)
+    res_haz.recommended.should_not contain("move_to")
+    mem2.has?("death").should be_false
+  end
+
+  it "prefers underground cobblestone or iron work at night in shelter when holding a pickaxe" do
+    mem = RosegoldDragon::Brain::Memory.new
+    shelter_night = RosegoldDragon::Brain::ProgressM2::Flags.new(time_of_day: 14_000_i64, in_shelter: true)
+
+    s2_low_cobble = base_m2_inv.merge({"iron_pickaxe" => 1, "bucket" => 1, "flint_and_steel" => 1, "cobblestone" => 10})
+    res_cobble = RosegoldDragon::Brain::ProgressM2.evaluate(s2_low_cobble, "minecraft:overworld", mem, shelter_night)
+    res_cobble.recommended.should eq("gather_blocks {\"name\": \"cobblestone\", \"count\": 26}")
+
+    s1_night_shelter = base_m2_inv.merge({"iron_pickaxe" => 1, "bucket" => 1, "cobblestone" => 10})
+    res_iron = RosegoldDragon::Brain::ProgressM2.evaluate(s1_night_shelter, "minecraft:overworld", mem, shelter_night)
+    res_iron.recommended.should eq("mine_ore {\"ore\": \"iron\", \"count\": 1}")
+
+    wood_pick_shelter = {"wooden_pickaxe" => 1}
+    res_wood_pick = RosegoldDragon::Brain::ProgressM2.evaluate(wood_pick_shelter, "minecraft:overworld", mem, shelter_night)
+    res_wood_pick.recommended.should contain("gather_blocks")
+    res_wood_pick.recommended.should contain("cobblestone")
+
+    empty_shelter = RosegoldDragon::Brain::ProgressM2.evaluate({} of String => Int32, "minecraft:overworld", mem, shelter_night)
+    empty_shelter.recommended.should contain("wait_or_unstuck")
+  end
 end
