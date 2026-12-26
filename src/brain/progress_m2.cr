@@ -82,6 +82,8 @@ module RosegoldDragon
         property passed_s0 : Bool
         property explore_direction : String
         property lava_search_turns : Int32
+        property bot_y : Int32
+        property consecutive_gather_out_of_reach : Int32
 
         def initialize(
           @nearby_crafting_table : Bool = false,
@@ -116,6 +118,8 @@ module RosegoldDragon
           @passed_s0 : Bool = false,
           @explore_direction : String = "east",
           @lava_search_turns : Int32 = 0,
+          @bot_y : Int32 = 64,
+          @consecutive_gather_out_of_reach : Int32 = 0,
         )
         end
       end
@@ -263,7 +267,13 @@ module RosegoldDragon
             deficit = iron_needed_for_kit - iron_ingots
             rec = if raw_iron >= deficit
                     if !Skills::Smelt.has_fuel?(inventory)
-                      "gather_blocks {\"name\": \"log\", \"count\": 4}"
+                      if Skills::InventoryMgr.total_logs(inventory) == 0 &&
+                         Skills::InventoryMgr.total_planks(inventory) == 0 &&
+                         (flags.bot_y < 56 || is_night)
+                        "mine_ore {\"ore\": \"coal\", \"count\": 2}"
+                      else
+                        "gather_blocks {\"name\": \"log\", \"count\": 4}"
+                      end
                     elsif !has_furnace_present && cobble < 8
                       "gather_blocks {\"name\": \"cobblestone\", \"count\": #{Math.min(64, 8 - cobble + 4)}}"
                     elsif !has_furnace_present && !has_table_present && Skills::Craft.logs_needed_for("crafting_table", 1, inventory) > 0
@@ -306,7 +316,12 @@ module RosegoldDragon
           exp_step: exp_step,
         )
 
-        if flags.consecutive_same_rec >= 6 && !(is_night && flags.in_shelter && recommended.starts_with?("wait_or_unstuck "))
+        if flags.consecutive_gather_out_of_reach >= 2 && recommended.starts_with?("gather_blocks ")
+          fb_primary = fallback.split(" then ", 2).first
+          recommended = fb_primary == recommended ? exp_step : fb_primary
+          next_explore_dir = CARDINALS[((CARDINALS.index(exp_dir) || 0) + 1) % 4]
+          fallback = in_nether ? "nether_travel {\"direction\": \"#{next_dir}\", \"distance\": 64, \"mode\": \"tunnel\"}" : "explore {\"distance\": 64, \"direction\": \"#{next_explore_dir}\"}"
+        elsif flags.consecutive_same_rec >= 6 && !(is_night && flags.in_shelter && recommended.starts_with?("wait_or_unstuck "))
           recommended, fallback = apply_stagnation_switch(
             stage: stage,
             recommended: recommended,
@@ -557,6 +572,8 @@ module RosegoldDragon
       ) : {String, String}
         if stage == Stage::S1Iron && raw_iron < iron_deficit && has_stone_or_better_pick
           {"mine_ore {\"ore\": \"iron\", \"count\": #{iron_deficit - raw_iron}}", "build_shelter {}"}
+        elsif stage_rec.starts_with?("mine_ore {\"ore\": \"coal\"") && has_pickaxe
+          {stage_rec, in_shelter ? "wait_or_unstuck {\"ticks\": 200}" : "build_shelter {}"}
         elsif stage == Stage::S3Portal &&
               stage_rec.starts_with?("mine_ore {\"ore\": \"lava_search\"") &&
               has_stone_or_better_pick

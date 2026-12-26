@@ -103,7 +103,13 @@ module RosegoldDragon
             Skills::InventoryMgr.equip_best_tool(bot, blk.name)
             mine_block_confirmed(bot, vec, blk.name)
           end
-          bot.move_to(target_vec, stuck_timeout_ticks: 35)
+          stepping_up = step.pos.y > bot.location.block.y
+          bot.start_jump if stepping_up
+          begin
+            bot.move_to(target_vec, stuck_timeout_ticks: 35)
+          ensure
+            bot.stop_jump if stepping_up && bot.connected?
+          end
         when MoveKind::Bridge
           if in_nether_profile
             bot.sneak(true)

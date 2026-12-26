@@ -312,9 +312,9 @@ module RosegoldDragon
 
           # StepUp / Jump (+1 Y)
           up_pos = cur.plus(dx, 1, dz)
-          if cur_headroom && within_radius?(up_pos, origin, options.max_radius)
+          if within_radius?(up_pos, origin, options.max_radius)
             up_floor = up_pos.plus(0, -1, 0) # (x+dx, y, z+dz)
-            if clearance_ok?(world, up_pos) && safe_stand_on?(world, up_floor)
+            if cur_headroom && clearance_ok?(world, up_pos) && safe_stand_on?(world, up_floor)
               if water_depth_allowed?(world, cur, up_pos, options)
                 move_kind = in_water ? MoveKind::Swim : MoveKind::StepUp
                 cost = in_water ? 2.2 : 1.6

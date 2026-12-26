@@ -286,4 +286,28 @@ describe RosegoldDragon::Nav::AStar do
     )
     deep_path.should be_nil
   end
+
+  it "digs an upward staircase out of a sealed underground shelter" do
+    world = RosegoldDragon::Nav::InMemoryWorldView.new(ground_y: 63)
+    # Sealed 1x2 pocket at (0, 56, 0) surrounded by stone on all sides and overhead.
+    world.set(0, 56, 0, "air")
+    world.set(0, 57, 0, "air")
+
+    start = RosegoldDragon::Nav::BlockPos.new(0, 56, 0)
+    goal = RosegoldDragon::Nav::BlockPos.new(8, 64, 0)
+    opts = RosegoldDragon::Nav::PathOptions.new(
+      allow_dig: true,
+      allow_bridge: true,
+      allow_pillar: true,
+      max_nodes: 4000,
+      max_radius: 16,
+      goal_tolerance: 1,
+    )
+
+    path = RosegoldDragon::Nav::AStar.find_path(world, start, goal, opts)
+    path.should_not be_nil
+    steps = path.not_nil!
+    steps.any? { |s| s.move == RosegoldDragon::Nav::MoveKind::DigThrough }.should be_true
+    steps.last.pos.y.should eq(64)
+  end
 end

@@ -246,6 +246,7 @@ module RosegoldDragon
           max_radius : Int32 = 48,
           trace : Telemetry::Trace? = nil,
           seal_staircase : Bool = false,
+          daytime : Bool = true,
         ) : ToolExecution
           clean = name.lchop("minecraft:").strip.downcase
           resolved = resolve_target(clean)
@@ -337,10 +338,10 @@ module RosegoldDragon
             target_pos = target_cand.pos
             target = Rosegold::Vec3i.new(target_pos.x, target_pos.y, target_pos.z)
 
-            approached = approach_target(bot, world, target, trace)
+            approached = approach_target(bot, world, target, trace, daytime: daytime)
             unless approached
               clear_obstructing_leaves(bot)
-              approached = approach_target(bot, world, target, trace)
+              approached = approach_target(bot, world, target, trace, daytime: daytime)
             end
             unless approached && (target.centered_3d - bot.eyes).length <= 4.5
               failed_targets.add(target_pos)
@@ -545,13 +546,21 @@ module RosegoldDragon
           results
         end
 
-        private def self.approach_target(bot, world : Nav::WorldView, target : Rosegold::Vec3i, trace : Telemetry::Trace?) : Bool
+        private def self.approach_target(
+          bot,
+          world : Nav::WorldView,
+          target : Rosegold::Vec3i,
+          trace : Telemetry::Trace?,
+          daytime : Bool = true,
+        ) : Bool
           center = target.centered_3d
           return true if (center - bot.eyes).length <= 4.0
 
           # Prefer 3D A* when target is further than immediate reach
           if (center - bot.eyes).length > 4.2
+            start_loc = bot.location
             goal = Nav::BlockPos.new(target.x, target.y, target.z)
+            profile = Nav::Hazards.profile(bot.world.name)
             opts = Nav::PathOptions.new(
               allow_dig: true,
               allow_bridge: false,
@@ -559,11 +568,34 @@ module RosegoldDragon
               max_nodes: 2500,
               max_radius: 48,
               goal_tolerance: 2,
-              hazard_profile: Nav::Hazards.profile(bot.world.name),
+              hazard_profile: profile,
               max_water_depth: 1,
             )
             Nav::Executor.navigate_to(bot, goal, trace, opts)
             return true if (center - bot.eyes).length <= 4.3
+
+            # If sealed in a shelter or underground during daytime, retry with full dig/pillar/bridge.
+            if daytime && (bot.location - start_loc).length < 1.0
+              escape_opts = Nav::PathOptions.new(
+                allow_dig: true,
+                allow_bridge: true,
+                allow_pillar: true,
+                max_nodes: 8000,
+                max_radius: 48,
+                goal_tolerance: 2,
+                hazard_profile: profile,
+                max_water_depth: 1,
+              )
+              Nav::Executor.navigate_to(bot, goal, trace, escape_opts)
+              return true if (center - bot.eyes).length <= 4.3
+
+              if (bot.location - start_loc).length < 1.0
+                if escape_sealed_upward(bot, trace, profile)
+                  Nav::Executor.navigate_to(bot, goal, trace, escape_opts)
+                  return true if (center - bot.eyes).length <= 4.3
+                end
+              end
+            end
           end
 
           # Direct close-range approach fallback
@@ -599,6 +631,32 @@ module RosegoldDragon
           end
 
           (center - bot.eyes).length <= 4.5
+        end
+
+        def self.escape_sealed_upward(
+          bot,
+          trace : Telemetry::Trace?,
+          profile : Nav::Hazards::Profile,
+        ) : Bool
+          start_loc = bot.location
+          feet = start_loc.block
+          escape_opts = Nav::PathOptions.new(
+            allow_dig: true,
+            allow_bridge: true,
+            allow_pillar: true,
+            max_nodes: 6000,
+            max_radius: 24,
+            goal_tolerance: 2,
+            hazard_profile: profile,
+            max_water_depth: 1,
+          )
+          CARDINAL_XZ.each do |dx, dz|
+            break unless bot.connected? && !bot.dead?
+            up_goal = Nav::BlockPos.new(feet.x + dx * 8, feet.y + 8, feet.z + dz * 8)
+            Nav::Executor.navigate_to(bot, up_goal, trace, escape_opts)
+            return true if (bot.location - start_loc).length >= 1.5
+          end
+          false
         end
 
         # Digs a safe 1x2 staircase downward (checking hazards and water before every dig) until exposing stone.

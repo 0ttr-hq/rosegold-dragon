@@ -525,4 +525,62 @@ describe RosegoldDragon::Brain::ProgressM2 do
     empty_shelter = RosegoldDragon::Brain::ProgressM2.evaluate({} of String => Int32, "minecraft:overworld", mem, shelter_night)
     empty_shelter.recommended.should contain("wait_or_unstuck")
   end
+
+  it "recommends mining coal for fuel when underground or at night with no wood" do
+    mem = RosegoldDragon::Brain::Memory.new
+    # Forest-plains-01 trace: underground at y=51 in shelter needing fuel for smelting.
+    inv = base_m2_inv.merge({
+      "cobblestone" => 92,
+      "raw_iron"    => 3,
+      "iron_ingot"  => 4,
+      "stick"       => 1,
+    })
+
+    underground_flags = RosegoldDragon::Brain::ProgressM2::Flags.new(
+      time_of_day: 2_000_i64,
+      in_shelter: true,
+      bot_y: 51,
+    )
+    res_ug = RosegoldDragon::Brain::ProgressM2.evaluate(inv, "minecraft:overworld", mem, underground_flags)
+    res_ug.stage.should eq(RosegoldDragon::Brain::ProgressM2::Stage::S1Iron)
+    res_ug.recommended.should eq("mine_ore {\"ore\": \"coal\", \"count\": 2}")
+
+    night_surface_flags = RosegoldDragon::Brain::ProgressM2::Flags.new(
+      time_of_day: 15_000_i64,
+      in_shelter: true,
+      bot_y: 64,
+    )
+    res_night = RosegoldDragon::Brain::ProgressM2.evaluate(inv, "minecraft:overworld", mem, night_surface_flags)
+    res_night.stage.should eq(RosegoldDragon::Brain::ProgressM2::Stage::S1Iron)
+    res_night.recommended.should eq("mine_ore {\"ore\": \"coal\", \"count\": 2}")
+
+    day_surface_flags = RosegoldDragon::Brain::ProgressM2::Flags.new(
+      time_of_day: 2_000_i64,
+      in_shelter: false,
+      bot_y: 64,
+    )
+    res_day = RosegoldDragon::Brain::ProgressM2.evaluate(inv, "minecraft:overworld", mem, day_surface_flags)
+    res_day.recommended.should eq("gather_blocks {\"name\": \"log\", \"count\": 4}")
+  end
+
+  it "switches immediately to fallback after two gather_blocks out_of_reach failures" do
+    mem = RosegoldDragon::Brain::Memory.new
+    inv = base_m2_inv.merge({"raw_iron" => 7})
+
+    one_fail = RosegoldDragon::Brain::ProgressM2::Flags.new(
+      explore_direction: "west",
+      consecutive_gather_out_of_reach: 1,
+      consecutive_same_rec: 1,
+    )
+    res_one = RosegoldDragon::Brain::ProgressM2.evaluate(inv, "minecraft:overworld", mem, one_fail)
+    res_one.recommended.should eq("gather_blocks {\"name\": \"log\", \"count\": 4}")
+
+    two_fails = RosegoldDragon::Brain::ProgressM2::Flags.new(
+      explore_direction: "west",
+      consecutive_gather_out_of_reach: 2,
+      consecutive_same_rec: 2,
+    )
+    res_two = RosegoldDragon::Brain::ProgressM2.evaluate(inv, "minecraft:overworld", mem, two_fails)
+    res_two.recommended.should eq("explore {\"distance\": 32, \"direction\": \"west\"}")
+  end
 end
