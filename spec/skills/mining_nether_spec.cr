@@ -84,4 +84,31 @@ describe "M2 Mining, Fluids, Nether, Blaze, and Crafting helpers" do
     shield_pat[0][0].should eq("spruce_planks")
     shield_pat[0][1].should eq("iron_ingot")
   end
+
+  it "computes staircase seal positions behind a descending step" do
+    feet = RosegoldDragon::Nav::BlockPos.new(10, 62, 5)
+    positions = RosegoldDragon::Skills::Build.staircase_seal_positions(feet, 1, 0)
+    positions.should eq([
+      RosegoldDragon::Nav::BlockPos.new(9, 63, 5),
+      RosegoldDragon::Nav::BlockPos.new(9, 64, 5),
+    ])
+  end
+
+  it "reports missing crafting ingredients and counts" do
+    missing = RosegoldDragon::Skills::Craft.missing_ingredients("furnace", 1, {"cobblestone" => 7})
+    missing["cobblestone"].should eq({7, 8})
+    RosegoldDragon::Skills::Craft.format_missing_summary("furnace", missing).should eq("Cannot craft furnace: missing cobblestone (have 7, need 8)")
+
+    none_missing = RosegoldDragon::Skills::Craft.missing_ingredients("furnace", 1, {"cobblestone" => 8})
+    none_missing.empty?.should be_true
+  end
+
+  it "prefers dirt over cobblestone and respects reserved cobblestone in best_disposable_scaffold" do
+    inv_both = {"dirt" => 3, "cobblestone" => 8}
+    RosegoldDragon::Skills::InventoryMgr.best_disposable_scaffold(inv_both, reserve_cobble: 8).should eq("dirt")
+
+    inv_cobble_only = {"cobblestone" => 8}
+    RosegoldDragon::Skills::InventoryMgr.best_disposable_scaffold(inv_cobble_only, reserve_cobble: 8).should be_nil
+    RosegoldDragon::Skills::InventoryMgr.best_disposable_scaffold(inv_cobble_only, reserve_cobble: 7).should eq("cobblestone")
+  end
 end

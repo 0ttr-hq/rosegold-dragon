@@ -128,4 +128,197 @@ describe RosegoldDragon::Brain::ProgressM2 do
     res.complete_m2.should be_true
     res.progress.size.should be <= 12
   end
+
+  it "handles overworld night with modulo 24000, underground work, and shelter" do
+    RosegoldDragon::Brain::ProgressM2.night_overworld?("minecraft:overworld", 13_000_i64).should be_true
+    RosegoldDragon::Brain::ProgressM2.night_overworld?("minecraft:overworld", 37_000_i64).should be_true
+    RosegoldDragon::Brain::ProgressM2.night_overworld?("minecraft:overworld", 23_500_i64).should be_false
+    RosegoldDragon::Brain::ProgressM2.night_overworld?("minecraft:overworld", 24_500_i64).should be_false
+    RosegoldDragon::Brain::ProgressM2.night_overworld?("minecraft:the_nether", 15_000_i64).should be_false
+
+    mem = RosegoldDragon::Brain::Memory.new
+    night_flags = RosegoldDragon::Brain::ProgressM2::Flags.new(time_of_day: 37_000_i64, in_shelter: false)
+    s0_logs = RosegoldDragon::Brain::ProgressM2.evaluate({} of String => Int32, "minecraft:overworld", mem, night_flags)
+    s0_logs.recommended.should eq("build_shelter {}")
+
+    shelter_flags = RosegoldDragon::Brain::ProgressM2::Flags.new(time_of_day: 37_000_i64, in_shelter: true)
+    s0_wait = RosegoldDragon::Brain::ProgressM2.evaluate({} of String => Int32, "minecraft:overworld", mem, shelter_flags)
+    s0_wait.recommended.should contain("wait_or_unstuck")
+
+    s1_iron = RosegoldDragon::Brain::ProgressM2.evaluate(base_m2_inv, "minecraft:overworld", mem, night_flags)
+    s1_iron.stage.should eq(RosegoldDragon::Brain::ProgressM2::Stage::S1Iron)
+    s1_iron.recommended.should contain("mine_ore")
+
+    s0_cobble_inv = {"crafting_table" => 1, "wooden_pickaxe" => 1}
+    s0_cobble = RosegoldDragon::Brain::ProgressM2.evaluate(s0_cobble_inv, "minecraft:overworld", mem, night_flags)
+    s0_cobble.recommended.should contain("gather_blocks")
+    s0_cobble.recommended.should contain("cobblestone")
+
+    portal_inv = base_m2_inv.merge({"iron_pickaxe" => 1, "bucket" => 1, "flint_and_steel" => 1, "cobblestone" => 40})
+    s3_night = RosegoldDragon::Brain::ProgressM2.evaluate(portal_inv, "minecraft:overworld", mem, night_flags)
+    s3_night.recommended.should eq("build_shelter {}")
+
+    s3_sheltered = RosegoldDragon::Brain::ProgressM2.evaluate(portal_inv, "minecraft:overworld", mem, shelter_flags)
+    s3_sheltered.recommended.should contain("wait_or_unstuck")
+
+    day_flags = RosegoldDragon::Brain::ProgressM2::Flags.new(time_of_day: 24_500_i64)
+    s3_day = RosegoldDragon::Brain::ProgressM2.evaluate(portal_inv, "minecraft:overworld", mem, day_flags)
+    s3_day.recommended.should contain("build_portal")
+  end
+
+  it "recommends eat_food when low health with food, and avoids retreat loop without food" do
+    mem = RosegoldDragon::Brain::Memory.new
+
+    eat_flags = RosegoldDragon::Brain::ProgressM2::Flags.new(health: 6.0, food_bar: 14)
+    eat_res = RosegoldDragon::Brain::ProgressM2.evaluate(base_m2_inv, "minecraft:overworld", mem, eat_flags)
+    eat_res.recommended.should eq("eat_food {}")
+
+    no_food_inv = base_m2_inv.reject { |k, _| k == "cooked_beef" }
+    in_cover_flags = RosegoldDragon::Brain::ProgressM2::Flags.new(
+      health: 4.33,
+      food_bar: 17,
+      in_shelter: true,
+      nearest_threat_dist: 4.0,
+      nearby_passive_food: false,
+      explore_direction: "south",
+    )
+    res_cover = RosegoldDragon::Brain::ProgressM2.evaluate(no_food_inv, "minecraft:overworld", mem, in_cover_flags)
+    res_cover.recommended.should_not contain("retreat")
+    res_cover.recommended.should contain("explore")
+    res_cover.recommended.should contain("south")
+
+    hunt_flags = RosegoldDragon::Brain::ProgressM2::Flags.new(
+      health: 4.33,
+      food_bar: 17,
+      in_shelter: true,
+      nearest_threat_dist: 4.0,
+      nearby_passive_food: true,
+    )
+    res_hunt = RosegoldDragon::Brain::ProgressM2.evaluate(no_food_inv, "minecraft:overworld", mem, hunt_flags)
+    res_hunt.recommended.should contain("hunt_mobs")
+
+    full_food_flags = RosegoldDragon::Brain::ProgressM2::Flags.new(
+      health: 4.33,
+      food_bar: 18,
+      in_shelter: true,
+      nearest_threat_dist: 4.0,
+    )
+    res_work = RosegoldDragon::Brain::ProgressM2.evaluate(no_food_inv, "minecraft:overworld", mem, full_food_flags)
+    res_work.recommended.should contain("mine_ore")
+  end
+
+  it "retreats once during daytime when hostile is within 6 blocks and health < 10" do
+    mem = RosegoldDragon::Brain::Memory.new
+    no_food_inv = base_m2_inv.reject { |k, _| k == "cooked_beef" }
+
+    exposed = RosegoldDragon::Brain::ProgressM2::Flags.new(health: 8.0, food_bar: 18, nearest_threat_dist: 5.0, in_shelter: false)
+    res_retreat = RosegoldDragon::Brain::ProgressM2.evaluate(no_food_inv, "minecraft:overworld", mem, exposed)
+    res_retreat.recommended.should eq("retreat {\"to\": \"cover\"}")
+
+    already_retreated = RosegoldDragon::Brain::ProgressM2::Flags.new(
+      health: 8.0,
+      food_bar: 18,
+      nearest_threat_dist: 5.0,
+      in_shelter: false,
+      last_tool: "retreat",
+    )
+    res_resume = RosegoldDragon::Brain::ProgressM2.evaluate(no_food_inv, "minecraft:overworld", mem, already_retreated)
+    res_resume.recommended.should contain("mine_ore")
+  end
+
+  it "never repeats the same no-op tool twice" do
+    mem = RosegoldDragon::Brain::Memory.new
+    eat_noop = RosegoldDragon::Brain::ProgressM2::Flags.new(health: 6.0, food_bar: 14, last_tool: "eat_food", last_tool_noop: true)
+    res_eat = RosegoldDragon::Brain::ProgressM2.evaluate(base_m2_inv, "minecraft:overworld", mem, eat_noop)
+    res_eat.recommended.should_not eq("eat_food {}")
+
+    shelter_noop = RosegoldDragon::Brain::ProgressM2::Flags.new(time_of_day: 14_000_i64, in_shelter: false, last_tool: "build_shelter", last_tool_noop: true)
+    res_shelter = RosegoldDragon::Brain::ProgressM2.evaluate({} of String => Int32, "minecraft:overworld", mem, shelter_noop)
+    res_shelter.recommended.should_not eq("build_shelter {}")
+  end
+
+  it "recommends death recovery only within dim, distance, age, and attempt limits" do
+    mem = RosegoldDragon::Brain::Memory.new
+    mem.set("death", "overworld", 10, 64, 10)
+
+    ok_flags = RosegoldDragon::Brain::ProgressM2::Flags.new(death_distance: 40.0, death_age_seconds: 120, death_recovery_attempts: 0)
+    res_ok = RosegoldDragon::Brain::ProgressM2.evaluate({} of String => Int32, "minecraft:overworld", mem, ok_flags)
+    res_ok.recommended.should eq("move_to {\"x\": 10, \"y\": 64, \"z\": 10}")
+
+    far = RosegoldDragon::Brain::ProgressM2::Flags.new(death_distance: 85.0, death_age_seconds: 120, death_recovery_attempts: 0)
+    RosegoldDragon::Brain::ProgressM2.evaluate({} of String => Int32, "minecraft:overworld", mem, far).recommended.should_not contain("move_to")
+
+    expired = RosegoldDragon::Brain::ProgressM2::Flags.new(death_distance: 40.0, death_age_seconds: 240, death_recovery_attempts: 0)
+    RosegoldDragon::Brain::ProgressM2.evaluate({} of String => Int32, "minecraft:overworld", mem, expired).recommended.should_not contain("move_to")
+
+    exhausted = RosegoldDragon::Brain::ProgressM2::Flags.new(death_distance: 40.0, death_age_seconds: 120, death_recovery_attempts: 2)
+    RosegoldDragon::Brain::ProgressM2.evaluate({} of String => Int32, "minecraft:overworld", mem, exhausted).recommended.should_not contain("move_to")
+
+    wrong_dim = RosegoldDragon::Brain::ProgressM2::Flags.new(death_distance: 20.0, death_age_seconds: 60, death_recovery_attempts: 0)
+    RosegoldDragon::Brain::ProgressM2.evaluate({} of String => Int32, "minecraft:the_nether", mem, wrong_dim).recommended.should_not contain("move_to")
+  end
+
+  it "does not gate S1 on food, hunts opportunistically, and gates S4 portal entry on 6 food" do
+    mem = RosegoldDragon::Brain::Memory.new
+    no_food_kit = {"crafting_table" => 1, "furnace" => 1, "stone_pickaxe" => 1, "stone_sword" => 1}
+
+    res_s1 = RosegoldDragon::Brain::ProgressM2.evaluate(no_food_kit, "minecraft:overworld", mem)
+    res_s1.stage.should eq(RosegoldDragon::Brain::ProgressM2::Stage::S1Iron)
+    res_s1.recommended.should contain("mine_ore")
+
+    opp_flags = RosegoldDragon::Brain::ProgressM2::Flags.new(nearby_passive_food: true)
+    res_opp = RosegoldDragon::Brain::ProgressM2.evaluate(no_food_kit, "minecraft:overworld", mem, opp_flags)
+    res_opp.stage.should eq(RosegoldDragon::Brain::ProgressM2::Stage::S1Iron)
+    res_opp.recommended.should contain("hunt_mobs")
+
+    s4_low_inv = no_food_kit.merge({"iron_pickaxe" => 1, "bucket" => 1, "flint_and_steel" => 1, "cobblestone" => 40, "cooked_beef" => 2})
+    s4_flags = RosegoldDragon::Brain::ProgressM2::Flags.new(portal_lit: true, explore_direction: "west")
+    res_s4_low = RosegoldDragon::Brain::ProgressM2.evaluate(s4_low_inv, "minecraft:overworld", mem, s4_flags)
+    res_s4_low.stage.should eq(RosegoldDragon::Brain::ProgressM2::Stage::S4Enter)
+    res_s4_low.recommended.should eq("explore {\"distance\": 32, \"direction\": \"west\"}")
+
+    s4_ready_inv = s4_low_inv.merge({"cooked_beef" => 6})
+    res_s4_ready = RosegoldDragon::Brain::ProgressM2.evaluate(s4_ready_inv, "minecraft:overworld", mem, s4_flags)
+    res_s4_ready.recommended.should eq("enter_portal {}")
+  end
+
+  it "switches after 6 identical stagnant recommendations and honors missing nearby stations" do
+    mem = RosegoldDragon::Brain::Memory.new
+
+    stagnant_s1 = RosegoldDragon::Brain::ProgressM2::Flags.new(consecutive_same_rec: 6, explore_direction: "east")
+    res_stag = RosegoldDragon::Brain::ProgressM2.evaluate(base_m2_inv, "minecraft:overworld", mem, stagnant_s1)
+    res_stag.recommended.should eq("explore {\"distance\": 64, \"direction\": \"south\"}")
+
+    no_food_inv = base_m2_inv.reject { |k, _| k == "cooked_beef" }
+    stagnant_explore = RosegoldDragon::Brain::ProgressM2::Flags.new(
+      health: 4.33,
+      food_bar: 17,
+      in_shelter: true,
+      consecutive_same_rec: 6,
+      explore_direction: "east",
+    )
+    res_to_iron = RosegoldDragon::Brain::ProgressM2.evaluate(no_food_inv, "minecraft:overworld", mem, stagnant_explore)
+    res_to_iron.recommended.should contain("mine_ore")
+
+    missing_table = {"furnace" => 1, "stone_pickaxe" => 1, "stone_sword" => 1, "oak_planks" => 4}
+    res_table = RosegoldDragon::Brain::ProgressM2.evaluate(missing_table, "minecraft:overworld", mem, RosegoldDragon::Brain::ProgressM2::Flags.new(nearby_crafting_table: false))
+    res_table.stage.should eq(RosegoldDragon::Brain::ProgressM2::Stage::S0BaseKit)
+    res_table.recommended.should contain("crafting_table")
+
+    missing_furnace = {"crafting_table" => 1, "stone_pickaxe" => 1, "stone_sword" => 1, "cobblestone" => 4}
+    res_furnace = RosegoldDragon::Brain::ProgressM2.evaluate(missing_furnace, "minecraft:overworld", mem, RosegoldDragon::Brain::ProgressM2::Flags.new(nearby_furnace: false))
+    res_furnace.stage.should eq(RosegoldDragon::Brain::ProgressM2::Stage::S0BaseKit)
+    res_furnace.recommended.should contain("cobblestone")
+  end
+
+  it "adds a cobblestone margin of 4 in S0 and S2 requests" do
+    mem = RosegoldDragon::Brain::Memory.new
+    s0_inv = {"crafting_table" => 1, "wooden_pickaxe" => 1}
+    s0_res = RosegoldDragon::Brain::ProgressM2.evaluate(s0_inv, "minecraft:overworld", mem)
+    s0_res.recommended.should eq("gather_blocks {\"name\": \"cobblestone\", \"count\": 17}")
+
+    s2_inv = base_m2_inv.merge({"iron_pickaxe" => 1, "bucket" => 1, "flint_and_steel" => 1, "cobblestone" => 10})
+    s2_res = RosegoldDragon::Brain::ProgressM2.evaluate(s2_inv, "minecraft:overworld", mem)
+    s2_res.recommended.should eq("gather_blocks {\"name\": \"cobblestone\", \"count\": 26}")
+  end
 end

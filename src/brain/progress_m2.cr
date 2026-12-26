@@ -287,6 +287,7 @@ module RosegoldDragon
             stage_fb: fallback,
             in_nether: in_nether,
             is_night: is_night,
+            in_shelter: flags.in_shelter,
             has_stone_or_better_pick: has_stone_or_better_pick,
             s1_done: s1_done,
             iron_deficit: iron_deficit,
@@ -343,6 +344,7 @@ module RosegoldDragon
         stage_fb : String,
         in_nether : Bool,
         is_night : Bool,
+        in_shelter : Bool,
         has_stone_or_better_pick : Bool,
         s1_done : Bool,
         iron_deficit : Int32,
@@ -355,7 +357,7 @@ module RosegoldDragon
         end
 
         if is_night
-          return {"build_shelter {}", "wait_or_unstuck {\"ticks\": 200}"}
+          return in_shelter ? {"wait_or_unstuck {\"ticks\": 200}", "wait_or_unstuck {\"ticks\": 100}"} : {"build_shelter {}", "wait_or_unstuck {\"ticks\": 200}"}
         end
 
         if recommended.starts_with?("explore ") && has_stone_or_better_pick && !s1_done

@@ -78,6 +78,12 @@ describe "M2 Snapshot phase view and bounding" do
         {"iron_ingot" => 7, "cobblestone" => 64, "blaze_rod" => 3},
         stage.id.includes?("s5") || stage.id.includes?("s6") || stage.id.includes?("s7") ? "minecraft:the_nether" : "minecraft:overworld",
         mem,
+        RosegoldDragon::Brain::ProgressM2::Flags.new(
+          explore_direction: "south",
+          time_of_day: 6000_i64,
+          death_distance: 40.0,
+          death_age_seconds: 60,
+        ),
       )
 
       blocks = Array.new(24) do |i|

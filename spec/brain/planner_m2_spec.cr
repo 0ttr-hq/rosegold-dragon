@@ -21,6 +21,9 @@ describe "M2 Planner prompt, tool validation, and single recent_outcomes" do
     RosegoldDragon::Brain::Planner.allowed_tools("M2").each do |tool_name|
       m2_prompt.should contain(tool_name)
     end
+    m2_prompt.should contain("Recommended next step")
+    m2_prompt.should contain("survival, night, health, food, and threats")
+    m2_prompt.should_not contain("health <= 8")
   end
 
   it "validates all 7 new M2 tools and defaults" do
