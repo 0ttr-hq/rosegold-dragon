@@ -236,6 +236,36 @@ module RosegoldDragon
           Fiber.yield
           lava_sources = Fluids.find_source_blocks(bot, "lava", radius: 48, limit: 8)
           Fiber.yield
+
+          # When we know about a lava pool from memory but can't see it from
+          # here, navigate to the waypoint and re-scan.  This handles the common
+          # case where mine_ore found lava underground but we're now on the
+          # surface.
+          if lava_sources.empty? && memory
+            if wp = memory.get("lava_pool")
+              if wp.dimension == bot.world.name.lchop("minecraft:")
+                wp_vec = Rosegold::Vec3i.new(wp.x, wp.y, wp.z)
+                dist = (wp_vec.centered_3d - bot.location).length
+                if dist > 6.0
+                  profile = Nav::Hazards.profile(bot.world.name)
+                  goal = Nav::BlockPos.new(wp.x, wp.y, wp.z)
+                  nav_opts = Nav::PathOptions.new(
+                    allow_dig: true,
+                    allow_bridge: true,
+                    allow_pillar: false,
+                    max_nodes: 12000,
+                    max_radius: Math.max(48, dist.to_i + 12),
+                    goal_tolerance: 3,
+                    hazard_profile: profile,
+                  )
+                  Nav::Executor.navigate_to(bot, goal, trace, nav_opts)
+                  Fiber.yield
+                  lava_sources = Fluids.find_source_blocks(bot, "lava", radius: 48, limit: 8)
+                end
+              end
+            end
+          end
+
           has_lava = !lava_sources.empty? || (memory.try(&.has?("lava_pool")) == true)
 
           chosen = choose_method(inv, nearby_obs.size, has_lava, method)

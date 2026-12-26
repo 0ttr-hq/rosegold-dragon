@@ -459,6 +459,79 @@ module RosegoldDragon
           false
         end
 
+        # Check if bot has clear line-of-sight to a block (no solid blocks in
+        # the way).  Uses a simple column check for the common underground-lava
+        # case where the source is directly below.
+        private def self.has_line_of_sight?(bot, target : Rosegold::Vec3i) : Bool
+          eyes = bot.eyes
+          dx = (target.x + 0.5) - eyes.x
+          dy = (target.y + 0.5) - eyes.y
+          dz = (target.z + 0.5) - eyes.z
+          dist = Math.sqrt(dx * dx + dy * dy + dz * dz)
+          return true if dist < 1.5
+          steps = (dist * 2).ceil.to_i
+          steps = Math.max(steps, 2)
+          (1...steps).each do |i|
+            t = i.to_f64 / steps
+            cx = eyes.x + dx * t
+            cy = eyes.y + dy * t
+            cz = eyes.z + dz * t
+            bx = cx.floor.to_i
+            by = cy.floor.to_i
+            bz = cz.floor.to_i
+            vec = Rosegold::Vec3i.new(bx, by, bz)
+            next if vec == target  # the target itself is fine
+            blk = bot.block_at(vec)
+            next unless blk
+            name = blk.name.lchop("minecraft:")
+            next if Nav::WorldView.non_solid_block?(name)
+            return false
+          end
+          true
+        end
+
+        # Dig a 1-wide shaft from the bot down towards the lava source, creating
+        # a clear line-of-sight.  Returns true when a path was opened, false if
+        # it could not finish (timeout, lost tool, etc.).
+        private def self.dig_shaft_to_expose(bot, src : Rosegold::Vec3i, trace : Telemetry::Trace?) : Bool
+          feet = bot.location.block
+          # Only dig straight down when the source is roughly below the bot.
+          return false if (src.x - feet.x).abs > 1 || (src.z - feet.z).abs > 1
+          target_y = src.y + 1  # stop one above the lava
+          y = feet.y - 1        # start below current feet
+          dug = 0
+          while y >= target_y && bot.connected? && !bot.dead? && dug < 12
+            pos = Rosegold::Vec3i.new(feet.x, y, feet.z)
+            blk = bot.block_at(pos)
+            if blk
+              name = blk.name.lchop("minecraft:")
+              unless Nav::WorldView.non_solid_block?(name)
+                InventoryMgr.equip_best_tool(bot, blk.name)
+                bot.look_at(pos.centered_3d)
+                est = begin
+                  bot.estimated_break_ticks(blk.name)
+                rescue
+                  80
+                end
+                begin
+                  bot.start_digging
+                  (est + 25).times do
+                    break unless bot.connected?
+                    bot.wait_tick
+                    chk = bot.block_at(pos)
+                    break if chk.nil? || Nav::WorldView.non_solid_block?(chk.name)
+                  end
+                ensure
+                  bot.stop_digging if bot.connected?
+                end
+                dug += 1
+              end
+            end
+            y -= 1
+          end
+          dug > 0
+        end
+
         private def self.try_collect_from_source(
           bot,
           src : Rosegold::Vec3i,
@@ -468,6 +541,13 @@ module RosegoldDragon
         ) : {Bool, Bool, Bool, ToolExecution?}
           return {false, false, false, nil} unless (src.centered_3d - bot.eyes).length <= 4.5
           return {false, false, false, nil} unless bot.inventory.pick("bucket")
+
+          # If no line-of-sight (underground lava), dig a shaft to expose it.
+          unless has_line_of_sight?(bot, src)
+            dig_shaft_to_expose(bot, src, nil)
+            # Re-check: still no LOS means we can't collect from here.
+            return {false, false, false, nil} unless has_line_of_sight?(bot, src)
+          end
 
           buckets_before = bot.inventory.count("bucket")
           filled_before = bot.inventory.count(filled_item)
