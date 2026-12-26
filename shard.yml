@@ -7,6 +7,8 @@ authors:
 targets:
   rosegold-dragon:
     main: src/main.cr
+  rosegold-dragon-grade:
+    main: src/eval/grade.cr
 
 crystal: ">= 1.17.0"
 

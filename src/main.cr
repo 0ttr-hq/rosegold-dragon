@@ -14,6 +14,14 @@ require "./skills/gather"
 require "./skills/craft_smelt"
 require "./skills/combat"
 require "./skills/build"
+require "./skills/shield"
+require "./skills/fluids"
+require "./skills/mining"
+require "./skills/portal"
+require "./skills/nether"
+require "./skills/blaze"
+require "./brain/memory"
+require "./brain/progress_m2"
 require "./brain/snapshot"
 require "./brain/client"
 require "./brain/planner"
@@ -30,6 +38,7 @@ module RosegoldDragon
     property milestone : String = "M0"
     property trace_dir : String = "runs/latest"
     property max_turns : Int32 = 20
+    property max_minutes : Int32? = nil
     property spectate_port : Int32 = 0
 
     def host_and_port : {String, Int32}
@@ -44,6 +53,7 @@ module RosegoldDragon
 
   class Runner
     @m1_completed_time_of_day : Int64? = nil
+    @episode_deadline : Time::Instant? = nil
 
     def initialize(@config : Config)
       @trace = Telemetry::Trace.new(@config.trace_dir)
@@ -55,21 +65,36 @@ module RosegoldDragon
       @in_shelter = false
       @explore_idx = 0
       @last_hunt_failed = false
+      @memory = Brain::Memory.new
+      @deaths = 0
+      @entered_nether = false
+      @portal_lit = false
+      @gravel_broken = 0
+      @nether_dir_index = 0
+      @nether_legs_in_dir = 0
+      @nearby_obsidian = false
+      @nearby_lava = false
+      @nearby_gravel = false
+      @on_fire = false
     end
 
     def run : Int32
       host, port = @config.host_and_port
       milestone_norm = @config.milestone.strip.upcase
+      if mins = @config.max_minutes
+        @episode_deadline = Time.instant + mins.minutes
+      end
 
       @trace.log("run_start", {
-        milestone: milestone_norm,
-        server:    "#{host}:#{port}",
-        username:  @config.username,
-        uuid:      @config.uuid,
-        seed:      @config.seed,
-        model_url: @config.model_url,
-        model:     @config.model,
-        max_turns: @config.max_turns,
+        milestone:   milestone_norm,
+        server:      "#{host}:#{port}",
+        username:    @config.username,
+        uuid:        @config.uuid,
+        seed:        @config.seed,
+        model_url:   @config.model_url,
+        model:       @config.model,
+        max_turns:   @config.max_turns,
+        max_minutes: @config.max_minutes,
       })
 
       client = Rosegold::Client.new(host, port, offline: {uuid: @config.uuid, username: @config.username})
@@ -83,6 +108,19 @@ module RosegoldDragon
       end
 
       bot.on(Rosegold::Event::Tick) { @tick_counter += 1 }
+      bot.on(Rosegold::Event::Died) do |_event|
+        @deaths += 1
+        loc = bot.location.block
+        @memory.set("death", bot.world.name, loc.x, loc.y, loc.z)
+      end
+      client.on(Rosegold::Clientbound::SetEntityData) do |packet|
+        next unless packet.entity_id == client.player.entity_id
+        packet.entries.each do |entry|
+          if entry.index == 0_u8 && (flags = entry.value).is_a?(UInt8)
+            @on_fire = (flags & 0x01_u8) != 0
+          end
+        end
+      end
 
       begin
         bot.join_game
@@ -103,7 +141,7 @@ module RosegoldDragon
           model: @config.model,
           api_key: @config.api_key,
         )
-        planner = Brain::Planner.new(llm_client)
+        planner = Brain::Planner.new(llm_client, milestone: milestone_norm)
 
         recent_outcomes = [] of Brain::ActionOutcome
         last_action : String? = nil
@@ -113,38 +151,68 @@ module RosegoldDragon
 
         (1..@config.max_turns).each do |turn|
           break unless bot.connected?
+          if (dl = @episode_deadline) && Time.instant >= dl
+            end_reason = "max_minutes_reached"
+            break
+          end
           turns_completed = turn
 
           # Poll reactive safety reflex before every planner turn
-          interrupt = Skills::Safety.check_and_react(bot, @trace)
+          interrupt = Skills::Safety.check_and_react(bot, @trace, on_fire: @on_fire)
           if interrupt != Skills::Safety::InterruptKind::None
             recent_outcomes << Brain::ActionOutcome.new(turn, "safety_interrupt", true, "Triggered #{interrupt}")
             last_action = "safety_interrupt: #{interrupt}"
           end
 
-          refresh_world_flags(bot)
+          refresh_world_flags(bot, milestone_norm)
 
-          goal = current_goal(bot, milestone_norm)
-          raw_snapshot = Brain::SnapshotBuilder.from_bot(
-            bot,
-            tick: @tick_counter,
-            goal: goal,
-            last_action: last_action,
-            recent_outcomes: recent_outcomes,
-            stuck: stuck,
-            in_shelter: @in_shelter,
-          )
-          snapshot = raw_snapshot.bounded(2000)
+          if milestone_norm == "M2"
+            eval_m2 = evaluate_m2(bot)
+            snapshot = Brain::SnapshotBuilder.from_bot_m2(
+              bot,
+              tick: @tick_counter,
+              goal: eval_m2.goal_text,
+              phase: eval_m2.phase,
+              progress: eval_m2.progress,
+              memory: @memory,
+              last_action: last_action,
+              recent_outcomes: recent_outcomes,
+              stuck: stuck,
+              in_shelter: @in_shelter,
+            ).bounded(2000)
 
-          @trace.log("snapshot", {
-            turn:             turn,
-            tick:             snapshot.tick,
-            estimated_tokens: snapshot.estimated_tokens,
-            snapshot:         snapshot,
-          })
+            @trace.log("snapshot", {
+              turn:             turn,
+              tick:             snapshot.tick,
+              estimated_tokens: snapshot.estimated_tokens,
+              phase:            snapshot.phase,
+              progress:         snapshot.progress,
+              memory:           snapshot.memory,
+              snapshot:         snapshot,
+            })
+          else
+            goal = current_goal(bot, milestone_norm)
+            raw_snapshot = Brain::SnapshotBuilder.from_bot(
+              bot,
+              tick: @tick_counter,
+              goal: goal,
+              last_action: last_action,
+              recent_outcomes: recent_outcomes,
+              stuck: stuck,
+              in_shelter: @in_shelter,
+            )
+            snapshot = raw_snapshot.bounded(2000)
+
+            @trace.log("snapshot", {
+              turn:             turn,
+              tick:             snapshot.tick,
+              estimated_tokens: snapshot.estimated_tokens,
+              snapshot:         snapshot,
+            })
+          end
 
           tool_call, completion = begin
-            planner.decide(snapshot, recent_outcomes.last(5), goal)
+            planner.decide(snapshot)
           rescue ex : Brain::ParseError | Brain::ClientError
             @trace.log("error", {
               turn:    turn,
@@ -168,7 +236,7 @@ module RosegoldDragon
           })
 
           exec = execute_tool(bot, tool_call)
-          refresh_world_flags(bot)
+          refresh_world_flags(bot, milestone_norm)
 
           last_action = "#{tool_call.tool}: #{exec.summary}"
           stuck = !exec.ok
@@ -188,7 +256,12 @@ module RosegoldDragon
             break
           end
 
-          if milestone_norm == "M1"
+          if milestone_norm == "M2"
+            if m2_complete?(bot)
+              end_reason = "m2_complete"
+              break
+            end
+          elsif milestone_norm == "M1"
             if m1_complete?(bot)
               @m1_completed_time_of_day ||= bot.world.time_of_day
               end_reason = "m1_complete"
@@ -202,20 +275,47 @@ module RosegoldDragon
           end
         end
 
-        refresh_world_flags(bot)
+        refresh_world_flags(bot, milestone_norm)
         m1_stat = m1_status_hash(bot)
-        completed = milestone_norm == "M1" ? m1_complete?(bot) : m0_complete?(bot)
+        completed = case milestone_norm
+                    when "M2" then m2_complete?(bot)
+                    when "M1" then m1_complete?(bot)
+                    else           m0_complete?(bot)
+                    end
 
-        @trace.log("run_end", {
-          reason:            end_reason,
-          turns:             turns_completed,
-          milestone:         milestone_norm,
-          m0_complete:       m0_complete?(bot),
-          m1_complete:       m1_complete?(bot),
-          move_to_succeeded: @move_to_succeeded,
-          oak_log_count:     bot.inventory.count("oak_log"),
-          m1_status:         m1_stat,
-        })
+        if milestone_norm == "M2"
+          eval_final = evaluate_m2(bot)
+          @trace.log("run_end", {
+            reason:            end_reason,
+            turns:             turns_completed,
+            milestone:         milestone_norm,
+            m0_complete:       m0_complete?(bot),
+            m1_complete:       m1_complete?(bot),
+            m2_complete:       m2_complete?(bot),
+            move_to_succeeded: @move_to_succeeded,
+            oak_log_count:     bot.inventory.count("oak_log"),
+            m1_status:         m1_stat,
+            m2_status:         {
+              stage:     eval_final.stage.short_name,
+              phase:     eval_final.phase,
+              blaze_rod: bot.inventory.count("blaze_rod"),
+              dimension: bot.world.name.lchop("minecraft:"),
+              alive:     !bot.dead?,
+              deaths:    @deaths,
+            },
+          })
+        else
+          @trace.log("run_end", {
+            reason:            end_reason,
+            turns:             turns_completed,
+            milestone:         milestone_norm,
+            m0_complete:       m0_complete?(bot),
+            m1_complete:       m1_complete?(bot),
+            move_to_succeeded: @move_to_succeeded,
+            oak_log_count:     bot.inventory.count("oak_log"),
+            m1_status:         m1_stat,
+          })
+        end
 
         completed ? 0 : 1
       rescue ex
@@ -233,7 +333,7 @@ module RosegoldDragon
       end
     end
 
-    private def refresh_world_flags(bot : Rosegold::Bot) : Nil
+    private def refresh_world_flags(bot : Rosegold::Bot, milestone : String = "M0") : Nil
       return unless bot.connected?
 
       feet_vec = bot.location.block
@@ -246,6 +346,59 @@ module RosegoldDragon
       if bot.inventory.count("furnace") > 0 || !bot.find_block("furnace", radius: 24).nil?
         @placed_furnace = true
       end
+
+      return unless milestone == "M2"
+
+      dim = bot.world.name.lchop("minecraft:")
+      if dim == "the_nether"
+        @entered_nether = true
+        if !@memory.has?("nether_portal")
+          if p = bot.find_block("nether_portal", radius: 24)
+            @memory.set("nether_portal", bot.world.name, p.position.x, p.position.y, p.position.z)
+          else
+            @memory.set("nether_portal", bot.world.name, feet_vec.x, feet_vec.y, feet_vec.z)
+          end
+        end
+        Skills::Nether.scan_fortress(bot, memory: @memory, radius: 96)
+      else
+        if p = bot.find_block("nether_portal", radius: 32)
+          @portal_lit = true
+          @memory.set("home_portal", bot.world.name, p.position.x, p.position.y, p.position.z)
+        end
+        @nearby_obsidian = bot.find_blocks("obsidian", radius: 32, limit: 4).size >= 4
+        @nearby_gravel = !bot.find_block("gravel", radius: 32).nil?
+        lava_sources = Skills::Fluids.find_source_blocks(bot, "lava", radius: 48, limit: 4)
+        @nearby_lava = !lava_sources.empty?
+        if @nearby_lava && !@memory.has?("lava_pool")
+          lv = lava_sources.first
+          @memory.set("lava_pool", bot.world.name, lv.x, lv.y, lv.z)
+        end
+      end
+    end
+
+    private def evaluate_m2(bot : Rosegold::Bot) : Brain::ProgressM2::Evaluation
+      inv = Skills::InventoryMgr.snapshot_inventory(bot)
+      nearby_passive = bot.connected? ? !bot.nearest_entity(max_distance: 64.0) { |e| Skills::Combat.matches_mob_type?(e.type, "food") }.nil? : false
+      nearby_berries = bot.connected? ? !bot.find_block("sweet_berry_bush", radius: 32).nil? : false
+
+      flags = Brain::ProgressM2::Flags.new(
+        placed_crafting_table: @placed_crafting_table,
+        placed_furnace: @placed_furnace,
+        portal_lit: @portal_lit,
+        entered_nether: @entered_nether,
+        gravel_broken: @gravel_broken,
+        nether_dir_index: @nether_dir_index,
+        nether_legs_in_dir: @nether_legs_in_dir,
+        nearby_obsidian: @nearby_obsidian,
+        nearby_lava: @nearby_lava,
+        nearby_gravel: @nearby_gravel,
+        nearby_passive_food: nearby_passive,
+        nearby_berries: nearby_berries,
+        last_hunt_failed: @last_hunt_failed,
+        offhand_shield: Skills::Shield.has_equipped?(bot),
+      )
+
+      Brain::ProgressM2.evaluate(inv, bot.world.name, @memory, flags)
     end
 
     private def current_goal(bot : Rosegold::Bot, milestone : String) : String
@@ -288,51 +441,57 @@ module RosegoldDragon
         return "All M1 survival goals complete (time_of_day=#{tod}). Call done."
       end
 
-        if bot.connected?
-          nearby_passive = bot.nearest_entity(max_distance: 64.0) { |e| Skills::Combat.matches_mob_type?(e.type, "food") }
-          nearby_berries = bot.find_block("sweet_berry_bush", radius: 32)
-        else
-          nearby_passive = nil
-          nearby_berries = nil
-        end
+      if bot.connected?
+        nearby_passive = bot.nearest_entity(max_distance: 64.0) { |e| Skills::Combat.matches_mob_type?(e.type, "food") }
+        nearby_berries = bot.find_block("sweet_berry_bush", radius: 32)
+      else
+        nearby_passive = nil
+        nearby_berries = nil
+      end
 
-        next_step = if !has_table && Skills::InventoryMgr.total_logs(inv) == 0 && Skills::InventoryMgr.total_planks(inv) < 4
-                      "gather_blocks name=\"log\" count=6"
-                    elsif !has_table
-                      "craft_item item=\"crafting_table\""
-                    elsif !has_stone_pick && inv.fetch("wooden_pickaxe", 0) == 0 && inv.fetch("cobblestone", 0) < 3
-                      if Skills::InventoryMgr.total_logs(inv) == 0 && Skills::InventoryMgr.total_planks(inv) < 3
-                        "gather_blocks name=\"log\" count=4"
-                      else
-                        "craft_item item=\"wooden_pickaxe\""
-                      end
-                    elsif (!has_stone_pick || !has_stone_sword || !has_furnace) &&
-                          inv.fetch("cobblestone", 0) < (has_stone_pick ? 0 : 3) + (has_stone_sword ? 0 : 2) + (has_furnace ? 0 : 8)
-                      needed_cobble = (has_stone_pick ? 0 : 3) + (has_stone_sword ? 0 : 2) + (has_furnace ? 0 : 8)
-                      "gather_blocks name=\"cobblestone\" count=#{needed_cobble - inv.fetch("cobblestone", 0)}"
-                    elsif !has_stone_pick
-                      "craft_item item=\"stone_pickaxe\""
-                    elsif !has_stone_sword
-                      "craft_item item=\"stone_sword\""
-                    elsif !has_furnace
-                      "craft_item item=\"furnace\""
-                    elsif food_count < 8
-                      if nearby_berries
-                        "gather_blocks name=\"sweet_berry_bush\" count=#{Math.max(2, 8 - food_count)} (sweet berry bush nearby)"
-                      elsif nearby_passive && !@last_hunt_failed
-                        "hunt_mobs mob_type=\"food\" count=4 (passive food mob detected nearby)"
-                      else
-                        "explore distance=32 (search new area for passive food animals)"
-                      end
+      next_step = if !has_table && Skills::InventoryMgr.total_logs(inv) == 0 && Skills::InventoryMgr.total_planks(inv) < 4
+                    "gather_blocks name=\"log\" count=6"
+                  elsif !has_table
+                    "craft_item item=\"crafting_table\""
+                  elsif !has_stone_pick && inv.fetch("wooden_pickaxe", 0) == 0 && inv.fetch("cobblestone", 0) < 3
+                    if Skills::InventoryMgr.total_logs(inv) == 0 && Skills::InventoryMgr.total_planks(inv) < 3
+                      "gather_blocks name=\"log\" count=4"
                     else
-                      "build_shelter"
+                      "craft_item item=\"wooden_pickaxe\""
                     end
+                  elsif (!has_stone_pick || !has_stone_sword || !has_furnace) &&
+                        inv.fetch("cobblestone", 0) < (has_stone_pick ? 0 : 3) + (has_stone_sword ? 0 : 2) + (has_furnace ? 0 : 8)
+                    needed_cobble = (has_stone_pick ? 0 : 3) + (has_stone_sword ? 0 : 2) + (has_furnace ? 0 : 8)
+                    "gather_blocks name=\"cobblestone\" count=#{needed_cobble - inv.fetch("cobblestone", 0)}"
+                  elsif !has_stone_pick
+                    "craft_item item=\"stone_pickaxe\""
+                  elsif !has_stone_sword
+                    "craft_item item=\"stone_sword\""
+                  elsif !has_furnace
+                    "craft_item item=\"furnace\""
+                  elsif food_count < 8
+                    if nearby_berries
+                      "gather_blocks name=\"sweet_berry_bush\" count=#{Math.max(2, 8 - food_count)} (sweet berry bush nearby)"
+                    elsif nearby_passive && !@last_hunt_failed
+                      "hunt_mobs mob_type=\"food\" count=4 (passive food mob detected nearby)"
+                    else
+                      "explore distance=32 (search new area for passive food animals)"
+                    end
+                  else
+                    "build_shelter"
+                  end
 
       "M1 Survival (time_of_day=#{tod}, missing: #{missing.join(", ")}). Recommended next step: #{next_step}."
     end
 
     private def m0_complete?(bot : Rosegold::Bot) : Bool
       @move_to_succeeded && @oak_log_gathered_ok && bot.inventory.count("oak_log") >= 4
+    end
+
+    private def m2_complete?(bot : Rosegold::Bot) : Bool
+      return false if bot.dead?
+      in_nether = bot.world.name.lchop("minecraft:") == "the_nether"
+      (@entered_nether || in_nether) && bot.inventory.count("blaze_rod") >= 6
     end
 
     private def m1_status_hash(bot : Rosegold::Bot)
@@ -385,9 +544,12 @@ module RosegoldDragon
         count = call.args["count"].as_i
         max_radius = call.args["max_radius"]?.try(&.as_i) || 48
         exec = Skills::Gather.run(bot, name, count, max_radius, @trace)
-        if name.lchop("minecraft:") == "oak_log" && exec.ok
+        clean_name = name.lchop("minecraft:")
+        if clean_name == "oak_log" && exec.ok
           collected = exec.details["collected"]?.try(&.as_i) || 0
           @oak_log_gathered_ok = true if collected >= 4
+        elsif clean_name == "gravel"
+          @gravel_broken += exec.details["broken_count"]?.try(&.as_i) || 0
         end
         exec
       when "craft_item"
@@ -428,12 +590,53 @@ module RosegoldDragon
       when "wait_or_unstuck"
         ticks = call.args["ticks"]?.try(&.as_i) || 20
         execute_wait_or_unstuck(bot, ticks)
+      when "mine_ore"
+        ore = call.args["ore"].as_s
+        count = call.args["count"].as_i
+        Skills::Mining.mine_ore(bot, ore, count, trace: @trace, memory: @memory)
+      when "collect_fluid"
+        fluid = call.args["fluid"].as_s
+        Skills::Fluids.collect(bot, fluid, trace: @trace, memory: @memory)
+      when "build_portal"
+        method = call.args["method"]?.try(&.as_s) || "auto"
+        exec = Skills::Portal.build(bot, method: method, memory: @memory, trace: @trace)
+        @portal_lit = true if exec.ok && exec.details["portal_lit"]?.try(&.as_bool?) == true
+        exec
+      when "enter_portal"
+        exec = Skills::Portal.enter(bot, memory: @memory, trace: @trace)
+        if exec.ok && exec.details["dimension"]?.try(&.as_s) == "the_nether"
+          @entered_nether = true
+        end
+        exec
+      when "nether_travel"
+        direction = call.args["direction"].as_s
+        distance = call.args["distance"]?.try(&.as_i) || 64
+        mode = call.args["mode"]?.try(&.as_s) || "tunnel"
+        exec = Skills::Nether.travel(bot, direction, distance, mode, memory: @memory, trace: @trace)
+        if exec.details["found_fortress"]?.try(&.as_bool?) == true
+          @nether_legs_in_dir = 0
+        else
+          @nether_legs_in_dir += 1
+          if @nether_legs_in_dir >= 4
+            @nether_legs_in_dir = 0
+            @nether_dir_index = (@nether_dir_index + 1) % 4
+          end
+        end
+        exec
+      when "fight_blazes"
+        count = call.args["count"]?.try(&.as_i) || 6
+        max_time_s = call.args["max_time_s"]?.try(&.as_i) || 120
+        Skills::Blaze.fight(bot, count: count, max_time_s: max_time_s, memory: @memory, trace: @trace)
+      when "retreat"
+        target = call.args["to"].as_s
+        Skills::Nether.retreat(bot, target, memory: @memory, trace: @trace)
       when "done"
         oak_count = bot.inventory.count("oak_log")
         details = {
           "oak_log_count"     => JSON::Any.new(oak_count.to_i64),
           "move_to_succeeded" => JSON::Any.new(@move_to_succeeded),
           "in_shelter"        => JSON::Any.new(@in_shelter),
+          "blaze_rod_count"   => JSON::Any.new(bot.inventory.count("blaze_rod").to_i64),
         }
         ToolExecution.new(true, "Agent signaled done (oak_log=#{oak_count})", details, done_requested: true)
       else
@@ -452,7 +655,8 @@ module RosegoldDragon
 
       world = Nav::RosegoldWorldView.new(bot)
       start_block = Nav::BlockPos.new(start_pos.block.x, start_pos.block.y, start_pos.block.z)
-      options = Nav::PathOptions.new(allow_dig: true, allow_bridge: true, allow_pillar: true, goal_tolerance: 1)
+      profile = bot.world.name.lchop("minecraft:") == "the_nether" ? Nav::Hazards.profile("the_nether") : nil
+      options = Nav::PathOptions.new(allow_dig: true, allow_bridge: true, allow_pillar: true, goal_tolerance: 1, hazard_profile: profile)
 
       if path = Nav::AStar.find_path(world, start_block, goal_block, options)
         used_astar = true
@@ -598,15 +802,18 @@ OptionParser.parse do |parser|
   parser.on("--api-key KEY", "Bearer API key (falls back to MAGNITUDE_API_KEY)") do |v|
     config.api_key = v
   end
-  parser.on("--milestone NAME", "Target milestone: M0 or M1 (default: M0)") do |v|
+  parser.on("--milestone NAME", "Target milestone: M0, M1, or M2 (default: M0)") do |v|
     config.milestone = v
   end
   parser.on("--trace-dir DIR", "Directory to write trace.jsonl (default: runs/latest)") do |v|
     config.trace_dir = v
   end
-  parser.on("--max-turns N", "Maximum planner turns (default: 20 for M0, 50 for M1)") do |v|
+  parser.on("--max-turns N", "Maximum planner turns (default: 20 for M0, 50 for M1, 400 for M2)") do |v|
     config.max_turns = v.to_i
     max_turns_explicit = true
+  end
+  parser.on("--max-minutes N", "Wall-clock episode limit in minutes (default: 90 for M2)") do |v|
+    config.max_minutes = v.to_i
   end
   parser.on("--spectate-port PORT", "Enable SpectateServer on 127.0.0.1:PORT when > 0") do |v|
     config.spectate_port = v.to_i
@@ -617,8 +824,16 @@ OptionParser.parse do |parser|
   end
 end
 
-if !max_turns_explicit && config.milestone.strip.upcase == "M1"
-  config.max_turns = 50
+milestone_up = config.milestone.strip.upcase
+unless max_turns_explicit
+  config.max_turns = case milestone_up
+                     when "M1" then 50
+                     when "M2" then 400
+                     else           20
+                     end
+end
+if config.max_minutes.nil? && milestone_up == "M2"
+  config.max_minutes = 90
 end
 
 runner = RosegoldDragon::Runner.new(config)

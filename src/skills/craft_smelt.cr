@@ -21,6 +21,7 @@ module RosegoldDragon
         "stick",
         "crafting_table",
         "torch",
+        "flint_and_steel",
       }
 
       def self.run(
@@ -36,7 +37,11 @@ module RosegoldDragon
         # Auto-craft missing intermediate planks and sticks in 2x2 inventory
         ensure_intermediates(bot, resolved, count)
 
-        table_pos : Rosegold::Vec3i? = nil
+        {% if @top_level.has_constant?("Rosegold") %}
+          table_pos : Rosegold::Vec3i? = nil
+        {% else %}
+          table_pos = nil
+        {% end %}
         placed_table = false
 
         if requires_table?(resolved)
@@ -161,6 +166,8 @@ module RosegoldDragon
           needed_sticks = 2 * count
         when "chest"
           needed_planks = 8 * count
+        when "shield"
+          needed_planks = 6 * count
         when "torch"
           needed_sticks = Math.max(1, (count + 3) // 4)
         end
@@ -202,36 +209,42 @@ module RosegoldDragon
         end
       end
 
-      private def self.craft_single(bot, item : String, placements : Int32, table : Rosegold::Vec3i?) : Bool
-        before = bot.inventory.count(item)
+      {% if @top_level.has_constant?("Rosegold") %}
+        private def self.craft_single(bot, item : String, placements : Int32, table : Rosegold::Vec3i?) : Bool
+          before = bot.inventory.count(item)
 
-        # 1. Try recipe book via Rosegold::Bot#craft
-        begin
-          bot.craft(item, placements, table: table)
-          bot.wait_ticks(2) if bot.connected?
-          return true if bot.inventory.count(item) > before
-        rescue Rosegold::Bot::CraftingError
-          # Fall back to manual pattern crafting
-        rescue
-          # Fall back to manual pattern crafting
+          # 1. Try recipe book via Rosegold::Bot#craft
+          begin
+            bot.craft(item, placements, table: table)
+            bot.wait_ticks(2) if bot.connected?
+            return true if bot.inventory.count(item) > before
+          rescue Rosegold::Bot::CraftingError
+            # Fall back to manual pattern crafting
+          rescue
+            # Fall back to manual pattern crafting
+          end
+
+          # 2. Fallback: explicit craft_pattern
+          inv = InventoryMgr.snapshot_inventory(bot)
+          pattern = pattern_for(item, inv)
+          return false unless pattern
+
+          begin
+            bot.craft_pattern(pattern, placements, table: table)
+            bot.wait_ticks(2) if bot.connected?
+            bot.inventory.count(item) > before
+          rescue
+            false
+          end
         end
-
-        # 2. Fallback: explicit craft_pattern
-        inv = InventoryMgr.snapshot_inventory(bot)
-        pattern = pattern_for(item, inv)
-        return false unless pattern
-
-        begin
-          bot.craft_pattern(pattern, placements, table: table)
-          bot.wait_ticks(2) if bot.connected?
-          bot.inventory.count(item) > before
-        rescue
+      {% else %}
+        private def self.craft_single(bot, item : String, placements : Int32, table) : Bool
           false
         end
-      end
+      {% end %}
 
       def self.pattern_for(item : String, inv : Hash(String, Int32)) : Array(Array(String?))?
-        plank = InventoryMgr.any_plank_in(inv) || "oak_planks"
+        plank = InventoryMgr.best_plank_in(inv) || "oak_planks"
 
         if item.ends_with?("_planks")
           log = InventoryMgr.planks_to_log(item)
@@ -326,86 +339,59 @@ module RosegoldDragon
             ["iron_ingot".as(String?), nil, "iron_ingot".as(String?)],
             [nil, "iron_ingot".as(String?), nil],
           ]
+        when "flint_and_steel"
+          [
+            ["iron_ingot".as(String?), "flint".as(String?)],
+          ]
+        when "shield"
+          [
+            [plank.as(String?), "iron_ingot".as(String?), plank.as(String?)],
+            [plank.as(String?), plank.as(String?), plank.as(String?)],
+            [nil, plank.as(String?), nil],
+          ]
         else
           nil
         end
       end
 
-      def self.find_or_place_station(bot, block_name : String, trace : Telemetry::Trace?) : {Rosegold::Vec3i?, Bool}
-        if existing = bot.find_block(block_name, radius: 16)
-          return {existing.position, false}
-        end
-
-        if placed = place_station_nearby(bot, block_name, allow_clear: true)
-          return {placed, true}
-        end
-
-        {nil, false}
-      end
-
-      def self.place_station_nearby(bot, block_name : String, allow_clear : Bool = false) : Rosegold::Vec3i?
-        return nil if bot.inventory.count(block_name) <= 0
-        return nil unless bot.inventory.pick(block_name)
-
-        feet = bot.location.block
-        offsets = [
-          {1, 0, 0}, {-1, 0, 0}, {0, 0, 1}, {0, 0, -1},
-          {1, 1, 0}, {-1, 1, 0}, {0, 1, 1}, {0, 1, -1},
-          {1, -1, 0}, {-1, -1, 0}, {0, -1, 1}, {0, -1, -1},
-          {1, 0, 1}, {-1, 0, 1}, {1, 0, -1}, {-1, 0, -1},
-          {2, 0, 0}, {-2, 0, 0}, {0, 0, 2}, {0, 0, -2},
-          {2, 1, 0}, {-2, 1, 0}, {0, 1, 2}, {0, 1, -2},
-          {2, -1, 0}, {-2, -1, 0}, {0, -1, 2}, {0, -1, -2},
-        ]
-
-        offsets.each do |dx, dy, dz|
-          place_pos = feet.plus(dx, dy, dz)
-          floor_pos = place_pos.down
-          cur = bot.block_at(place_pos)
-          flr = bot.block_at(floor_pos)
-          next unless cur && Nav::WorldView.non_solid_block?(cur.name)
-          next unless flr && !Nav::WorldView.non_solid_block?(flr.name)
-
-          bot.stop_digging
-          bot.wait_tick if bot.connected?
-          bot.inventory.pick(block_name)
-          bot.place_block_against(floor_pos, BlockFace::Top)
-          bot.wait_ticks(4) if bot.connected?
-
-          if bot.block_at(place_pos).try(&.name) == block_name
-            return place_pos
+      {% if @top_level.has_constant?("Rosegold") %}
+        def self.find_or_place_station(bot, block_name : String, trace : Telemetry::Trace?) : {Rosegold::Vec3i?, Bool}
+          if existing = bot.find_block(block_name, radius: 16)
+            return {existing.position, false}
           end
+
+          if placed = place_station_nearby(bot, block_name, allow_clear: true)
+            return {placed, true}
+          end
+
+          {nil, false}
         end
 
-        if allow_clear
-          [{1, 0, 0}, {-1, 0, 0}, {0, 0, 1}, {0, 0, -1}].each do |dx, dy, dz|
+        def self.place_station_nearby(bot, block_name : String, allow_clear : Bool = false) : Rosegold::Vec3i?
+          return nil if bot.inventory.count(block_name) <= 0
+          return nil unless bot.inventory.pick(block_name)
+
+          feet = bot.location.block
+          offsets = [
+            {1, 0, 0}, {-1, 0, 0}, {0, 0, 1}, {0, 0, -1},
+            {1, 1, 0}, {-1, 1, 0}, {0, 1, 1}, {0, 1, -1},
+            {1, -1, 0}, {-1, -1, 0}, {0, -1, 1}, {0, -1, -1},
+            {1, 0, 1}, {-1, 0, 1}, {1, 0, -1}, {-1, 0, -1},
+            {2, 0, 0}, {-2, 0, 0}, {0, 0, 2}, {0, 0, -2},
+            {2, 1, 0}, {-2, 1, 0}, {0, 1, 2}, {0, 1, -2},
+            {2, -1, 0}, {-2, -1, 0}, {0, -1, 2}, {0, -1, -2},
+          ]
+
+          offsets.each do |dx, dy, dz|
             place_pos = feet.plus(dx, dy, dz)
             floor_pos = place_pos.down
             cur = bot.block_at(place_pos)
             flr = bot.block_at(floor_pos)
-            next unless cur && Nav::Hazards.breakable?(cur.name) && !Nav::Hazards.hazard?(cur.name)
+            next unless cur && Nav::WorldView.non_solid_block?(cur.name)
             next unless flr && !Nav::WorldView.non_solid_block?(flr.name)
 
-            InventoryMgr.equip_best_tool(bot, cur.name)
-            bot.look_at(place_pos.centered_3d)
-            est = begin
-              bot.estimated_break_ticks(cur.name)
-            rescue
-              40
-            end
-            begin
-              bot.start_digging
-              (est + 15).times do
-                break unless bot.connected?
-                bot.wait_tick
-                chk = bot.block_at(place_pos)
-                break if chk.nil? || Nav::WorldView.non_solid_block?(chk.name)
-              end
-            ensure
-              bot.stop_digging if bot.connected?
-            end
+            bot.stop_digging
             bot.wait_tick if bot.connected?
-
             bot.inventory.pick(block_name)
             bot.place_block_against(floor_pos, BlockFace::Top)
             bot.wait_ticks(4) if bot.connected?
@@ -414,48 +400,87 @@ module RosegoldDragon
               return place_pos
             end
           end
-        end
 
-        # Last resort: jump-place directly under the bot's own feet (works on any solid ground/leaves)
-        if bot.inventory.count(block_name) > 0 && bot.inventory.pick(block_name)
-          feet_now = bot.location.block
-          below = feet_now.down
-          above_head = feet_now.plus(0, 2, 0)
-          if bot.block_at(below).try { |b| !Nav::WorldView.non_solid_block?(b.name) } &&
-             bot.block_at(above_head).try { |b| Nav::WorldView.non_solid_block?(b.name) }
-            bot.stop_digging
-            bot.start_jump
-            bot.wait_ticks(4) if bot.connected?
-            bot.inventory.pick(block_name)
-            bot.place_block_against(below, BlockFace::Top)
-            bot.wait_ticks(3) if bot.connected?
-            bot.stop_jump
-            bot.wait_ticks(3) if bot.connected?
-            if bot.block_at(feet_now).try(&.name) == block_name
-              return feet_now
+          if allow_clear
+            [{1, 0, 0}, {-1, 0, 0}, {0, 0, 1}, {0, 0, -1}].each do |dx, dy, dz|
+              place_pos = feet.plus(dx, dy, dz)
+              floor_pos = place_pos.down
+              cur = bot.block_at(place_pos)
+              flr = bot.block_at(floor_pos)
+              next unless cur && Nav::Hazards.breakable?(cur.name) && !Nav::Hazards.hazard?(cur.name)
+              next unless flr && !Nav::WorldView.non_solid_block?(flr.name)
+
+              InventoryMgr.equip_best_tool(bot, cur.name)
+              bot.look_at(place_pos.centered_3d)
+              est = begin
+                bot.estimated_break_ticks(cur.name)
+              rescue
+                40
+              end
+              begin
+                bot.start_digging
+                (est + 15).times do
+                  break unless bot.connected?
+                  bot.wait_tick
+                  chk = bot.block_at(place_pos)
+                  break if chk.nil? || Nav::WorldView.non_solid_block?(chk.name)
+                end
+              ensure
+                bot.stop_digging if bot.connected?
+              end
+              bot.wait_tick if bot.connected?
+
+              bot.inventory.pick(block_name)
+              bot.place_block_against(floor_pos, BlockFace::Top)
+              bot.wait_ticks(4) if bot.connected?
+
+              if bot.block_at(place_pos).try(&.name) == block_name
+                return place_pos
+              end
             end
           end
+
+          # Last resort: jump-place directly under the bot's own feet (works on any solid ground/leaves)
+          if bot.inventory.count(block_name) > 0 && bot.inventory.pick(block_name)
+            feet_now = bot.location.block
+            below = feet_now.down
+            above_head = feet_now.plus(0, 2, 0)
+            if bot.block_at(below).try { |b| !Nav::WorldView.non_solid_block?(b.name) } &&
+               bot.block_at(above_head).try { |b| Nav::WorldView.non_solid_block?(b.name) }
+              bot.stop_digging
+              bot.start_jump
+              bot.wait_ticks(4) if bot.connected?
+              bot.inventory.pick(block_name)
+              bot.place_block_against(below, BlockFace::Top)
+              bot.wait_ticks(3) if bot.connected?
+              bot.stop_jump
+              bot.wait_ticks(3) if bot.connected?
+              if bot.block_at(feet_now).try(&.name) == block_name
+                return feet_now
+              end
+            end
+          end
+
+          nil
         end
 
-        nil
-      end
+        def self.navigate_near(bot, target : Rosegold::Vec3i, trace : Telemetry::Trace?) : Bool
+          dy = (target.y - bot.location.y.floor).abs
+          return true if (target.centered_3d - bot.eyes).length <= 3.8 && dy <= 2
 
-      def self.navigate_near(bot, target : Rosegold::Vec3i, trace : Telemetry::Trace?) : Bool
-        dy = (target.y - bot.location.y.floor).abs
-        return true if (target.centered_3d - bot.eyes).length <= 3.8 && dy <= 2
+          goal = Nav::BlockPos.new(target.x, target.y, target.z)
+          opts = Nav::PathOptions.new(allow_dig: true, allow_bridge: false, allow_pillar: true, goal_tolerance: 2)
+          Nav::Executor.navigate_to(bot, goal, trace, opts)
+          return true if (target.centered_3d - bot.eyes).length <= 4.0
 
-        goal = Nav::BlockPos.new(target.x, target.y, target.z)
-        opts = Nav::PathOptions.new(allow_dig: true, allow_bridge: false, allow_pillar: true, goal_tolerance: 2)
-        Nav::Executor.navigate_to(bot, goal, trace, opts)
-        return true if (target.centered_3d - bot.eyes).length <= 4.0
-
-        begin
-          bot.move_to(target.centered_floor.with_y(bot.location.y), stuck_timeout_ticks: 25)
-        rescue Rosegold::Physics::MovementStuck
-          # Best effort
+          begin
+            bot.move_to(target.centered_floor.with_y(bot.location.y), stuck_timeout_ticks: 25)
+          rescue Rosegold::Physics::MovementStuck
+            # Best effort
+          end
+          (target.centered_3d - bot.eyes).length <= 4.3
         end
-        (target.centered_3d - bot.eyes).length <= 4.3
-      end
+      {% end %}
     end
 
     module Smelt
@@ -540,8 +565,9 @@ module RosegoldDragon
             end
 
             # Wait for smelting progress up to bounded timeout (~10s = 200 ticks per item)
-            max_wait_ticks = Math.min(smelt_qty * 220 + 60, 1800)
+            max_wait_ticks = Math.min(smelt_qty * 220 + 100, 2400)
             waited = 0
+            empty_ingredient_ticks = 0
             while bot.connected? && !bot.dead? && waited < max_wait_ticks
               bot.wait_ticks(10)
               waited += 10
@@ -549,11 +575,14 @@ module RosegoldDragon
               if !res.empty? && res.count.to_i32 >= smelt_qty
                 break
               end
-              if furnace.ingredient.empty? && !res.empty?
-                break
-              end
-              if furnace.ingredient.empty? && furnace.fuel.empty? && waited >= 40
-                break
+              if furnace.ingredient.empty?
+                empty_ingredient_ticks += 10
+                # Wait up to 230 ticks after the last ingredient enters the active slot
+                # so the final item (for example raw_iron -> iron_ingot) finishes smelting.
+                break if furnace.fuel.empty? && empty_ingredient_ticks >= 40
+                break if empty_ingredient_ticks >= 230
+              else
+                empty_ingredient_ticks = 0
               end
             end
 
@@ -577,15 +606,22 @@ module RosegoldDragon
           )
         end
 
-        ok = smelted_count > 0
+        inv_after = InventoryMgr.snapshot_inventory(bot)
+        inv_delta = if !smelted_item.empty?
+                      inv_after.fetch(smelted_item, 0) - inv.fetch(smelted_item, 0)
+                    else
+                      0
+                    end
+        confirmed_count = Math.max(smelted_count, inv_delta)
+        ok = confirmed_count > 0
         details = {
           "input"          => JSON::Any.new(clean_input),
           "fuel"           => JSON::Any.new(resolved_fuel),
           "smelted_item"   => JSON::Any.new(smelted_item),
-          "smelted_count"  => JSON::Any.new(smelted_count.to_i64),
+          "smelted_count"  => JSON::Any.new(confirmed_count.to_i64),
           "placed_furnace" => JSON::Any.new(placed_furnace),
         }
-        summary = ok ? "Smelted #{smelted_count}x #{smelted_item} from #{clean_input} using #{resolved_fuel}" : "Smelted 0 items from #{clean_input}"
+        summary = ok ? "Smelted #{confirmed_count}x #{smelted_item} from #{clean_input} using #{resolved_fuel}" : "Smelted 0 items from #{clean_input}"
         ToolExecution.new(ok, summary, details)
       end
     end

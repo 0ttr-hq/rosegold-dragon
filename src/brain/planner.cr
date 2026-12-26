@@ -89,13 +89,13 @@ module RosegoldDragon
         "fight_blazes",
       }
 
-      VALID_DIRECTIONS       = Set{"north", "south", "east", "west", "random"}
-      VALID_CARDINALS        = Set{"north", "south", "east", "west"}
-      VALID_ORES             = Set{"iron", "coal", "gold", "diamond"}
-      VALID_FLUIDS           = Set{"water", "lava"}
-      VALID_PORTAL_METHODS   = Set{"auto", "cast", "mine", "repair"}
-      VALID_NETHER_MODES     = Set{"tunnel", "surface"}
-      VALID_RETREAT_TARGETS  = Set{"cover", "portal", "fortress"}
+      VALID_DIRECTIONS      = Set{"north", "south", "east", "west", "random"}
+      VALID_CARDINALS       = Set{"north", "south", "east", "west"}
+      VALID_ORES            = Set{"iron", "coal", "gold", "diamond"}
+      VALID_FLUIDS          = Set{"water", "lava"}
+      VALID_PORTAL_METHODS  = Set{"auto", "cast", "mine", "repair"}
+      VALID_NETHER_MODES    = Set{"tunnel", "surface"}
+      VALID_RETREAT_TARGETS = Set{"cover", "portal", "fortress"}
 
       MINE_ORE_KEYS      = Set{"ore", "count"}
       COLLECT_FLUID_KEYS = Set{"fluid"}
