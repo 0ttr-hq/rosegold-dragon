@@ -455,6 +455,14 @@ module RosegoldDragon
         end
 
         if is_night
+          # Mine at night instead of waiting when we still need iron (S1/S2)
+          if has_stone_or_better_pick && !s1_done
+            need = Math.max(1, iron_deficit - raw_iron)
+            return in_shelter ? {"mine_ore {\"ore\": \"iron\", \"count\": #{need}}", "wait_or_unstuck {\"ticks\": 200}"} : {"build_shelter {}", "mine_ore {\"ore\": \"iron\", \"count\": #{need}}"}
+          elsif has_stone_or_better_pick && iron_deficit > 0
+            need = Math.max(1, iron_deficit - raw_iron)
+            return in_shelter ? {"mine_ore {\"ore\": \"iron\", \"count\": #{need}}", "wait_or_unstuck {\"ticks\": 200}"} : {"build_shelter {}", "mine_ore {\"ore\": \"iron\", \"count\": #{need}}"}
+          end
           return in_shelter ? {"wait_or_unstuck {\"ticks\": 200}", "wait_or_unstuck {\"ticks\": 100}"} : {"build_shelter {}", "wait_or_unstuck {\"ticks\": 200}"}
         end
 
