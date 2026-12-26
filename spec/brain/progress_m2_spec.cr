@@ -125,7 +125,7 @@ describe RosegoldDragon::Brain::ProgressM2 do
     # Stagnation switch in S3 switches to lava search, never build_portal or gather obsidian.
     stag_flags = RosegoldDragon::Brain::ProgressM2::Flags.new(
       nearby_lava: true,
-      consecutive_same_rec: 6,
+      consecutive_same_rec: 3,
       explore_direction: "east",
     )
     res_stag = RosegoldDragon::Brain::ProgressM2.evaluate(inv, "minecraft:overworld", mem_lava, stag_flags)
@@ -134,7 +134,7 @@ describe RosegoldDragon::Brain::ProgressM2 do
     res_stag.recommended.should eq("explore {\"distance\": 64, \"direction\": \"south\"}")
 
     stag_explore = RosegoldDragon::Brain::ProgressM2::Flags.new(
-      consecutive_same_rec: 6,
+      consecutive_same_rec: 3,
       explore_direction: "east",
       lava_search_turns: 0,
     )
@@ -228,11 +228,13 @@ describe RosegoldDragon::Brain::ProgressM2 do
     portal_inv = base_m2_inv.merge({"iron_pickaxe" => 1, "bucket" => 1, "flint_and_steel" => 1, "cobblestone" => 40})
     night_lava_flags = RosegoldDragon::Brain::ProgressM2::Flags.new(time_of_day: 37_000_i64, in_shelter: false, nearby_lava: true)
     s3_night = RosegoldDragon::Brain::ProgressM2.evaluate(portal_inv, "minecraft:overworld", mem, night_lava_flags)
-    s3_night.recommended.should eq("build_shelter {}")
+    s3_night.recommended.should contain("mine_ore")
+    s3_night.recommended.should contain("lava_search")
 
     shelter_lava_flags = RosegoldDragon::Brain::ProgressM2::Flags.new(time_of_day: 37_000_i64, in_shelter: true, nearby_lava: true)
     s3_sheltered = RosegoldDragon::Brain::ProgressM2.evaluate(portal_inv, "minecraft:overworld", mem, shelter_lava_flags)
-    s3_sheltered.recommended.should contain("wait_or_unstuck")
+    s3_sheltered.recommended.should contain("mine_ore")
+    s3_sheltered.recommended.should contain("lava_search")
 
     day_flags = RosegoldDragon::Brain::ProgressM2::Flags.new(time_of_day: 24_500_i64, nearby_lava: true)
     s3_day = RosegoldDragon::Brain::ProgressM2.evaluate(portal_inv, "minecraft:overworld", mem, day_flags)
@@ -358,7 +360,7 @@ describe RosegoldDragon::Brain::ProgressM2 do
   it "switches after 6 identical stagnant recommendations and honors missing nearby stations" do
     mem = RosegoldDragon::Brain::Memory.new
 
-    stagnant_s1 = RosegoldDragon::Brain::ProgressM2::Flags.new(consecutive_same_rec: 6, explore_direction: "east")
+    stagnant_s1 = RosegoldDragon::Brain::ProgressM2::Flags.new(consecutive_same_rec: 3, explore_direction: "east")
     res_stag = RosegoldDragon::Brain::ProgressM2.evaluate(base_m2_inv, "minecraft:overworld", mem, stagnant_s1)
     res_stag.recommended.should eq("explore {\"distance\": 64, \"direction\": \"south\"}")
 
@@ -367,7 +369,7 @@ describe RosegoldDragon::Brain::ProgressM2 do
       health: 4.33,
       food_bar: 17,
       in_shelter: true,
-      consecutive_same_rec: 6,
+      consecutive_same_rec: 3,
       explore_direction: "east",
     )
     res_to_iron = RosegoldDragon::Brain::ProgressM2.evaluate(no_food_inv, "minecraft:overworld", mem, stagnant_explore)

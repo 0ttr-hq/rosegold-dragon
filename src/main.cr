@@ -329,7 +329,7 @@ module RosegoldDragon
 
               progress_json = em.progress.to_json
               rec_tool = em.recommended.split(' ', 2).first?
-              if @stagnant_rec_count >= 6 && tool_call.tool == rec_tool
+              if @stagnant_rec_count >= 3 && tool_call.tool == rec_tool
                 @stagnant_rec_count = 0
               elsif progress_json == @last_m2_progress_json && tool_call.tool == @last_m2_rec_tool
                 @stagnant_rec_count += 1
@@ -878,6 +878,15 @@ module RosegoldDragon
         method = call.args["method"]?.try(&.as_s) || "auto"
         exec = Skills::Portal.build(bot, method: method, memory: @memory, trace: @trace)
         @portal_lit = true if exec.ok && exec.details["portal_lit"]?.try(&.as_bool?) == true
+        # When lava collection fails, clear the waypoint so the ladder switches
+        # to lava_search instead of repeating build_portal on unreachable lava.
+        if !exec.ok
+          reason = exec.details["reason"]?.try(&.as_s?)
+          if reason && reason.starts_with?("lava_collect_failed")
+            @memory.delete("lava_pool")
+            @nearby_lava = false
+          end
+        end
         exec
       when "enter_portal"
         exec = Skills::Portal.enter(bot, memory: @memory, trace: @trace)

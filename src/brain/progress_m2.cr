@@ -321,7 +321,7 @@ module RosegoldDragon
           recommended = fb_primary == recommended ? exp_step : fb_primary
           next_explore_dir = CARDINALS[((CARDINALS.index(exp_dir) || 0) + 1) % 4]
           fallback = in_nether ? "nether_travel {\"direction\": \"#{next_dir}\", \"distance\": 64, \"mode\": \"tunnel\"}" : "explore {\"distance\": 64, \"direction\": \"#{next_explore_dir}\"}"
-        elsif flags.consecutive_same_rec >= 6 && !(is_night && flags.in_shelter && recommended.starts_with?("wait_or_unstuck "))
+        elsif flags.consecutive_same_rec >= 3 && !(is_night && flags.in_shelter && recommended.starts_with?("wait_or_unstuck "))
           recommended, fallback = apply_stagnation_switch(
             stage: stage,
             recommended: recommended,
@@ -582,6 +582,9 @@ module RosegoldDragon
           {"mine_ore {\"ore\": \"iron\", \"count\": #{iron_deficit - raw_iron}}", "build_shelter {}"}
         elsif stage_rec.starts_with?("mine_ore {\"ore\": \"coal\"") && has_pickaxe
           {stage_rec, in_shelter ? "wait_or_unstuck {\"ticks\": 200}" : "build_shelter {}"}
+        elsif stage == Stage::S3Portal && has_stone_or_better_pick
+          # At night during portal stage, dig for lava underground instead of waiting.
+          {"mine_ore {\"ore\": \"lava_search\", \"count\": 1}", in_shelter ? "wait_or_unstuck {\"ticks\": 200}" : "build_shelter {}"}
         elsif stage == Stage::S3Portal &&
               stage_rec.starts_with?("mine_ore {\"ore\": \"lava_search\"") &&
               has_stone_or_better_pick
