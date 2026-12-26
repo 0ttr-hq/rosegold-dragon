@@ -306,6 +306,7 @@ module RosegoldDragon
           has_pickaxe: has_pickaxe,
           raw_iron: raw_iron,
           iron_deficit: iron_deficit,
+          cobble: cobble,
           cur_dir: cur_dir,
           exp_step: exp_step,
         )
@@ -415,6 +416,7 @@ module RosegoldDragon
         has_pickaxe : Bool,
         raw_iron : Int32,
         iron_deficit : Int32,
+        cobble : Int32,
         cur_dir : String,
         exp_step : String,
       ) : {String, String}
@@ -447,6 +449,7 @@ module RosegoldDragon
             has_pickaxe: has_pickaxe,
             raw_iron: raw_iron,
             iron_deficit: iron_deficit,
+            cobble: cobble,
           )
         elsif flags.death_cause_drowning || flags.death_waypoint_hazardous
           memory.delete("death")
@@ -498,6 +501,7 @@ module RosegoldDragon
         has_pickaxe : Bool,
         raw_iron : Int32,
         iron_deficit : Int32,
+        cobble : Int32,
       ) : {String, String}
         if stage == Stage::S1Iron && raw_iron < iron_deficit && has_stone_or_better_pick
           {"mine_ore {\"ore\": \"iron\", \"count\": #{iron_deficit - raw_iron}}", "build_shelter {}"}
@@ -509,6 +513,15 @@ module RosegoldDragon
           {stage_rec, "wait_or_unstuck {\"ticks\": 200}"}
         elsif !in_shelter
           {"build_shelter {}", "retreat {\"to\": \"cover\"}"}
+        elsif in_shelter && has_pickaxe
+          if has_stone_or_better_pick && iron_deficit > raw_iron
+            {"mine_ore {\"ore\": \"iron\", \"count\": #{iron_deficit - raw_iron}}", "wait_or_unstuck {\"ticks\": 200}"}
+          elsif cobble < 32
+            needed = Math.min(64, 32 - cobble + 4)
+            {"gather_blocks {\"name\": \"cobblestone\", \"count\": #{needed}}", "wait_or_unstuck {\"ticks\": 200}"}
+          else
+            {"wait_or_unstuck {\"ticks\": 200}", "wait_or_unstuck {\"ticks\": 100}"}
+          end
         else
           {"wait_or_unstuck {\"ticks\": 200}", "wait_or_unstuck {\"ticks\": 100}"}
         end

@@ -173,8 +173,9 @@ module RosegoldDragon
           end
 
           rods_after = bot.inventory.count("blaze_rod")
-          gained = rods_after - rods_before
-          ok = gained >= count || rods_after >= 6
+          gained = Math.max(0, rods_after - rods_before)
+          died = bot.dead?
+          ok = !died && (gained >= count || rods_after >= 6)
 
           details = {
             "requested"        => JSON::Any.new(count.to_i64),
@@ -182,9 +183,14 @@ module RosegoldDragon
             "rods_after"       => JSON::Any.new(rods_after.to_i64),
             "gained"           => JSON::Any.new(gained.to_i64),
             "kills"            => JSON::Any.new(kills.to_i64),
+            "died"             => JSON::Any.new(died),
             "retreated_low_hp" => JSON::Any.new(retreated_low_hp),
           }
-          summary = "Blaze fight collected #{gained}/#{count} rod(s) (total=#{rods_after}, kills=#{kills}, low_hp_retreat=#{retreated_low_hp})"
+          summary = if died
+                      "Blaze fight collected #{gained}/#{count} rod(s) (died during call, total=#{rods_after}, kills=#{kills}, low_hp_retreat=#{retreated_low_hp})"
+                    else
+                      "Blaze fight collected #{gained}/#{count} rod(s) (total=#{rods_after}, kills=#{kills}, low_hp_retreat=#{retreated_low_hp})"
+                    end
           ToolExecution.new(ok, summary, details)
         end
 

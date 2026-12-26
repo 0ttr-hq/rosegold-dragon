@@ -148,15 +148,17 @@ module RosegoldDragon
         end
 
         after_count = bot.inventory.count(resolved)
-        delta = after_count - before_count
+        delta = Math.max(0, after_count - before_count)
+        died = bot.dead?
 
-        ok = crafted_ok || delta > 0
+        ok = !died && (crafted_ok || delta > 0)
         details = {
           "item"            => JSON::Any.new(resolved),
           "requested"       => JSON::Any.new(count.to_i64),
-          "crafted"         => JSON::Any.new(Math.max(0, delta).to_i64),
+          "crafted"         => JSON::Any.new(delta.to_i64),
           "inventory_after" => JSON::Any.new(after_count.to_i64),
           "placed_table"    => JSON::Any.new(placed_table),
+          "died"            => JSON::Any.new(died),
         }
         if tp = table_pos
           details["table_pos"] = JSON::Any.new({
@@ -165,14 +167,16 @@ module RosegoldDragon
             "z" => JSON::Any.new(tp.z.to_i64),
           })
           {% if @top_level.has_constant?("Rosegold") %}
-            if pickup_station && placed_table
+            if pickup_station && placed_table && !died
               picked_up = pickup_station_block(bot, tp, "crafting_table")
               details["picked_up_table"] = JSON::Any.new(picked_up)
             end
           {% end %}
         end
 
-        summary = if ok
+        summary = if died
+                    "Failed to craft #{resolved}: died during call (total=#{after_count})"
+                  elsif ok
                     "Crafted #{delta}x #{resolved} (total=#{after_count})"
                   else
                     missing_after = missing_ingredients(resolved, count, InventoryMgr.snapshot_inventory(bot))
@@ -868,18 +872,20 @@ module RosegoldDragon
 
         inv_after = InventoryMgr.snapshot_inventory(bot)
         inv_delta = if !smelted_item.empty?
-                      inv_after.fetch(smelted_item, 0) - inv.fetch(smelted_item, 0)
+                      Math.max(0, inv_after.fetch(smelted_item, 0) - inv.fetch(smelted_item, 0))
                     else
                       0
                     end
-        confirmed_count = Math.max(smelted_count, inv_delta)
-        ok = confirmed_count > 0
+        confirmed_count = Math.max(0, Math.max(smelted_count, inv_delta))
+        died = bot.dead?
+        ok = !died && confirmed_count > 0
         details = {
           "input"          => JSON::Any.new(clean_input),
           "fuel"           => JSON::Any.new(resolved_fuel),
           "smelted_item"   => JSON::Any.new(smelted_item),
           "smelted_count"  => JSON::Any.new(confirmed_count.to_i64),
           "placed_furnace" => JSON::Any.new(placed_furnace),
+          "died"           => JSON::Any.new(died),
         }
         {% if @top_level.has_constant?("Rosegold") %}
           if pickup_station && ok && furnace_pos && (placed_furnace || bot.inventory.count("furnace") == 0)
@@ -887,7 +893,13 @@ module RosegoldDragon
             details["picked_up_furnace"] = JSON::Any.new(picked_up)
           end
         {% end %}
-        summary = ok ? "Smelted #{confirmed_count}x #{smelted_item} from #{clean_input} using #{resolved_fuel}" : "Smelted 0 items from #{clean_input}"
+        summary = if died
+                    "Smelted #{confirmed_count} items from #{clean_input} (died during call)"
+                  elsif ok
+                    "Smelted #{confirmed_count}x #{smelted_item} from #{clean_input} using #{resolved_fuel}"
+                  else
+                    "Smelted 0 items from #{clean_input}"
+                  end
         ToolExecution.new(ok, summary, details)
       end
     end

@@ -382,7 +382,7 @@ module RosegoldDragon
             end
             if broken
               broken_count += 1
-              collect_drops(bot, target, inv_key, any_log, target_total)
+              collect_drops(bot, world, target, inv_key, any_log, target_total)
               after_dig_inv = count_target(bot, inv_key, any_log)
               if !want_cobble || after_dig_inv > before_dig_inv
                 consecutive_failures = 0
@@ -404,26 +404,36 @@ module RosegoldDragon
             end
           end
 
+          if broken_count > 0 && count_target(bot, inv_key, any_log) < target_total && bot.connected? && !bot.dead? && !flooded
+            sweep_nearby_drops(bot, world, inv_key, any_log, target_total)
+          end
+
           inv_after = count_target(bot, inv_key, any_log)
           collected = safe_collected_count(inv_before, inv_after)
-          stop_reason = "bot_died" if bot.dead?
-          ok = !flooded && !bot.dead? && collected >= count
+          missing = Math.max(0, count - collected)
+          died = bot.dead?
+          stop_reason = "bot_died" if died
+          ok = !flooded && !died && collected >= count
 
           details = {
             "block_name"       => JSON::Any.new(clean),
             "requested"        => JSON::Any.new(count.to_i64),
             "collected"        => JSON::Any.new(collected.to_i64),
+            "missing"          => JSON::Any.new(missing.to_i64),
             "broken_count"     => JSON::Any.new(broken_count.to_i64),
             "inventory_before" => JSON::Any.new(inv_before.to_i64),
             "inventory_after"  => JSON::Any.new(inv_after.to_i64),
             "attempts"         => JSON::Any.new(attempts.to_i64),
             "flooded"          => JSON::Any.new(flooded),
+            "died"             => JSON::Any.new(died),
             "stop_reason"      => JSON::Any.new(stop_reason || ""),
           }
           summary = if ok
                       "Gathered #{collected}/#{count} #{clean} (broken=#{broken_count}, total=#{inv_after})"
+                    elsif died
+                      "Gathered #{collected}/#{count} #{clean} (died during call, broken=#{broken_count}, total=#{inv_after})"
                     else
-                      "Gathered #{collected}/#{count} #{clean} (broken=#{broken_count}, total=#{inv_after}, reason=#{stop_reason || "incomplete"})"
+                      "Gathered #{collected}/#{count} #{clean} (#{missing} still missing, broken=#{broken_count}, total=#{inv_after}, reason=#{stop_reason || "incomplete"})"
                     end
           ToolExecution.new(ok, summary, details)
         end
@@ -758,20 +768,61 @@ module RosegoldDragon
           {broken, reason}
         end
 
-        private def self.collect_drops(bot, target : Rosegold::Vec3i, clean : String, any_log : Bool, target_total : Int32) : Nil
+        private def self.safe_item_drop?(world : Nav::WorldView, pos : Rosegold::Vec3d) : Bool
+          bvec = pos.block
+          ipos = Nav::BlockPos.new(bvec.x, bvec.y, bvec.z)
+          return false if Nav::Hazards.lethal?(world.block_name(ipos))
+          Nav::Hazards.water_depth(world, ipos, 2) <= 1
+        end
+
+        private def self.collect_drops(
+          bot,
+          world : Nav::WorldView,
+          target : Rosegold::Vec3i,
+          clean : String,
+          any_log : Bool,
+          target_total : Int32,
+        ) : Nil
           begin
             bot.move_to(target.centered_floor.with_y(bot.location.y), stuck_timeout_ticks: 20)
           rescue Rosegold::Physics::MovementStuck
             # Continue to item scan
           end
 
-          15.times do
-            break unless bot.connected?
+          22.times do
+            break unless bot.connected? && !bot.dead?
             break if count_target(bot, clean, any_log) >= target_total
 
-            if item_ent = bot.nearest_entity(max_distance: 5.0) { |e| e.type == "item" }
+            if item_ent = bot.nearest_entity(max_distance: 6.0) { |e| e.type == "item" && safe_item_drop?(world, e.position) }
+              dest_y = (item_ent.position.y - bot.location.y).abs <= 1.2 ? item_ent.position.y : bot.location.y
               begin
-                bot.move_to(item_ent.position.with_y(bot.location.y), stuck_timeout_ticks: 15)
+                bot.move_to(item_ent.position.with_y(dest_y), stuck_timeout_ticks: 15)
+                bot.wait_ticks(2) if bot.connected?
+              rescue Rosegold::Physics::MovementStuck
+                bot.wait_tick
+              end
+            else
+              bot.wait_tick
+            end
+          end
+        end
+
+        private def self.sweep_nearby_drops(
+          bot,
+          world : Nav::WorldView,
+          clean : String,
+          any_log : Bool,
+          target_total : Int32,
+        ) : Nil
+          25.times do
+            break unless bot.connected? && !bot.dead?
+            break if count_target(bot, clean, any_log) >= target_total
+
+            if item_ent = bot.nearest_entity(max_distance: 6.0) { |e| e.type == "item" && safe_item_drop?(world, e.position) }
+              dest_y = (item_ent.position.y - bot.location.y).abs <= 1.2 ? item_ent.position.y : bot.location.y
+              begin
+                bot.move_to(item_ent.position.with_y(dest_y), stuck_timeout_ticks: 15)
+                bot.wait_ticks(2) if bot.connected?
               rescue Rosegold::Physics::MovementStuck
                 bot.wait_tick
               end

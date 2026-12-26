@@ -85,6 +85,10 @@ module RosegoldDragon
         required_pickaxe_tier(ore).any? { |pick| inv.fetch(pick, 0) > 0 }
       end
 
+      def self.safe_collected_count(inv_before : Int32, inv_after : Int32) : Int32
+        Math.max(0, inv_after - inv_before)
+      end
+
       def self.peek_dig(
         world : Nav::WorldView,
         target : Nav::BlockPos,
@@ -373,8 +377,9 @@ module RosegoldDragon
           end
 
           inv_after = bot.inventory.count(item_key)
-          collected = Math.max(0, inv_after - inv_before)
-          ok = !flooded && !bot.dead? && collected >= count
+          collected = safe_collected_count(inv_before, inv_after)
+          died = bot.dead?
+          ok = !flooded && !died && collected >= count
 
           details = {
             "ore"               => JSON::Any.new(clean_ore),
@@ -387,9 +392,12 @@ module RosegoldDragon
             "lava_plugged"      => JSON::Any.new(lava_plugged.to_i64),
             "water_plugged"     => JSON::Any.new(water_plugged.to_i64),
             "flooded"           => JSON::Any.new(flooded),
+            "died"              => JSON::Any.new(died),
             "returned_to_entry" => JSON::Any.new(returned),
           }
-          summary = if flooded
+          summary = if died
+                      "Mined #{collected}/#{count} #{item_key} (died during call, blocks_dug=#{blocks_dug}, lava_plugged=#{lava_plugged}, water_plugged=#{water_plugged}, returned=#{returned})"
+                    elsif flooded
                       "Mined #{collected}/#{count} #{item_key} (flooded, blocks_dug=#{blocks_dug}, lava_plugged=#{lava_plugged}, water_plugged=#{water_plugged}, returned=#{returned})"
                     else
                       "Mined #{collected}/#{count} #{item_key} (blocks_dug=#{blocks_dug}, lava_plugged=#{lava_plugged}, water_plugged=#{water_plugged}, returned=#{returned})"

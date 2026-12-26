@@ -146,7 +146,8 @@ module RosegoldDragon
         end
         food_gained = Math.max(0, food_after - food_before)
         loot_collected = true if food_gained > 0
-        ok = !bot.dead? && (is_food_hunt ? food_gained > 0 : (kills > 0 || food_gained > 0))
+        died = bot.dead?
+        ok = !died && (is_food_hunt ? food_gained > 0 : (kills > 0 || food_gained > 0))
 
         details = {
           "mob_type"       => JSON::Any.new(mob_type),
@@ -155,9 +156,12 @@ module RosegoldDragon
           "food_before"    => JSON::Any.new(food_before.to_i64),
           "food_after"     => JSON::Any.new(food_after.to_i64),
           "food_gained"    => JSON::Any.new(food_gained.to_i64),
+          "died"           => JSON::Any.new(died),
           "loot_collected" => JSON::Any.new(loot_collected),
         }
-        summary = if ok
+        summary = if died
+                    "Hunted #{kills}/#{count} #{mob_type} (died during call, food #{food_before}->#{food_after})"
+                  elsif ok
                     "Hunted #{kills}/#{count} #{mob_type} (food #{food_before}->#{food_after})"
                   elsif kills > 0 && is_food_hunt
                     "Hunted #{kills}/#{count} #{mob_type} but collected no food drops (food #{food_before}->#{food_after})"
