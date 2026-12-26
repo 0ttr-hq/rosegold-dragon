@@ -6,6 +6,25 @@ module RosegoldDragon
   module Brain
     class ParseError < Exception; end
 
+    struct ToolSpec
+      getter name : String
+      getter args_desc : String
+      getter description : String
+      getter milestones : Set(String)
+
+      def initialize(
+        @name : String,
+        @args_desc : String,
+        @description : String,
+        @milestones : Set(String),
+      )
+      end
+
+      def to_prompt_line : String
+        "- #{@name} #{@args_desc}: #{@description}"
+      end
+    end
+
     struct ToolCall
       include JSON::Serializable
 
@@ -22,6 +41,29 @@ module RosegoldDragon
     end
 
     class Planner
+      M0_M1_M2 = Set{"M0", "M1", "M2"}
+      M2_ONLY  = Set{"M2"}
+
+      TOOL_TABLE = [
+        ToolSpec.new("move_to", %({"x":num,"y":num,"z":num}), "A* pathfind to coordinates.", M0_M1_M2),
+        ToolSpec.new("gather_blocks", %({"name":str,"count":1..64,"max_radius":1..64}), "Mine blocks and collect drops.", M0_M1_M2),
+        ToolSpec.new("craft_item", %({"item":str,"count":1..64}), "Craft item with auto intermediates.", M0_M1_M2),
+        ToolSpec.new("smelt_item", %({"input":str,"count":1..64,"fuel":str}), "Smelt items in a furnace.", M0_M1_M2),
+        ToolSpec.new("hunt_mobs", %({"mob_type":str,"count":1..16,"max_time_s":5..120}), "Hunt mobs and collect drops.", M0_M1_M2),
+        ToolSpec.new("eat_food", %({}), "Eat best available food.", M0_M1_M2),
+        ToolSpec.new("build_shelter", %({}), "Build enclosed shelter here.", M0_M1_M2),
+        ToolSpec.new("explore", %({"distance":4..64,"direction":n|s|e|w|random}), "Explore outward in the overworld.", M0_M1_M2),
+        ToolSpec.new("wait_or_unstuck", %({"ticks":1..200}), "Nudge sideways and wait.", M0_M1_M2),
+        ToolSpec.new("done", %({}), "End run once goal is met.", M0_M1_M2),
+        ToolSpec.new("mine_ore", %({"ore":"iron"|"coal"|"gold"|"diamond","count":1..32}), "Branch-mine ore safely.", M2_ONLY),
+        ToolSpec.new("collect_fluid", %({"fluid":"water"|"lava"}), "Fill a bucket from a source.", M2_ONLY),
+        ToolSpec.new("build_portal", %({"method":"auto"|"cast"|"mine"|"repair"}), "Build and light a portal.", M2_ONLY),
+        ToolSpec.new("enter_portal", %({}), "Enter portal into the Nether.", M2_ONLY),
+        ToolSpec.new("nether_travel", %({"direction":"north"|"south"|"east"|"west","distance":16..128,"mode":"tunnel"|"surface"}), "Travel in the Nether.", M2_ONLY),
+        ToolSpec.new("fight_blazes", %({"count":1..12,"max_time_s":30..300}), "Fight blazes from cover.", M2_ONLY),
+        ToolSpec.new("retreat", %({"to":"cover"|"portal"|"fortress"}), "Retreat to safety waypoint.", M2_ONLY),
+      ]
+
       ALLOWED_TOOLS = Set{
         "move_to",
         "gather_blocks",
@@ -42,9 +84,26 @@ module RosegoldDragon
         "build_shelter",
         "explore",
         "hunt_mobs",
+        "build_portal",
+        "enter_portal",
+        "fight_blazes",
       }
 
-      VALID_DIRECTIONS = Set{"north", "south", "east", "west", "random"}
+      VALID_DIRECTIONS       = Set{"north", "south", "east", "west", "random"}
+      VALID_CARDINALS        = Set{"north", "south", "east", "west"}
+      VALID_ORES             = Set{"iron", "coal", "gold", "diamond"}
+      VALID_FLUIDS           = Set{"water", "lava"}
+      VALID_PORTAL_METHODS   = Set{"auto", "cast", "mine", "repair"}
+      VALID_NETHER_MODES     = Set{"tunnel", "surface"}
+      VALID_RETREAT_TARGETS  = Set{"cover", "portal", "fortress"}
+
+      MINE_ORE_KEYS      = Set{"ore", "count"}
+      COLLECT_FLUID_KEYS = Set{"fluid"}
+      BUILD_PORTAL_KEYS  = Set{"method"}
+      EMPTY_KEYS         = Set(String).new
+      NETHER_TRAVEL_KEYS = Set{"direction", "distance", "mode"}
+      FIGHT_BLAZES_KEYS  = Set{"count", "max_time_s"}
+      RETREAT_KEYS       = Set{"to"}
 
       SYSTEM_PROMPT = <<-PROMPT
       You are the planning layer of a Minecraft survival agent powered by Rosegold.
@@ -92,25 +151,56 @@ module RosegoldDragon
       - Return strictly valid JSON.
       PROMPT
 
-      def initialize(@client : Client, @max_retries : Int32 = 2)
+      M2_PROMPT_HEADER = <<-PROMPT
+      You plan for a Minecraft survival bot. Reply with ONE JSON object and nothing else:
+      {"tool": "<name>", "args": {...}, "reason": "<under 15 words>"}
+
+      Milestone M2: reach the Nether and collect 6 blaze rods.
+      The snapshot has: phase, progress, memory (saved waypoints), pos, dimension, health, food,
+      inventory, nearby_blocks, threats, others, recent_outcomes, and goal.
+
+      Rules, in priority order:
+      1. health <= 8 or threats within 6 blocks while health <= 12: call retreat {"to":"cover"}, then eat_food.
+      2. food <= 8: call eat_food.
+      3. Otherwise do the "Recommended next step" in goal.
+      4. If the last 2 recent_outcomes for that same tool have ok=false, do the "Fallback" in goal instead.
+      5. In the_nether never call explore or build_shelter; use nether_travel and retreat.
+      6. Never invent tools, arguments, or coordinates. Use coordinates only from memory, nearby_blocks, or threats.
+
+      Tools:
+      PROMPT
+
+      getter milestone : String
+
+      def initialize(@client : Client, @max_retries : Int32 = 2, milestone : String = "M0")
+        @milestone = milestone.strip.upcase
+      end
+
+      def self.allowed_tools(milestone : String = "M0") : Set(String)
+        norm = milestone.strip.upcase
+        return ALLOWED_TOOLS if norm == "M0" || norm == "M1"
+        TOOL_TABLE.select(&.milestones.includes?(norm)).map(&.name).to_set
+      end
+
+      def self.system_prompt(milestone : String = "M0") : String
+        norm = milestone.strip.upcase
+        return SYSTEM_PROMPT if norm == "M0" || norm == "M1"
+        lines = TOOL_TABLE.select(&.milestones.includes?(norm)).map(&.to_prompt_line)
+        "#{M2_PROMPT_HEADER}\n#{lines.join("\n")}"
+      end
+
+      def self.build_user_message(snapshot : StateSnapshot) : String
+        "Current state:\n#{snapshot.to_json}\n\nRespond with one JSON tool call."
       end
 
       def decide(
         snapshot : StateSnapshot,
-        recent_outcomes : Array(ActionOutcome),
-        goal : String,
+        recent_outcomes : Array(ActionOutcome)? = nil,
+        goal : String? = nil,
       ) : {ToolCall, CompletionResult}
-        user_payload = JSON.build do |json|
-          json.object do
-            json.field "goal", goal
-            json.field "snapshot", snapshot
-            json.field "recent_outcomes", recent_outcomes
-          end
-        end
-
         messages = [
-          ChatMessage.new("system", SYSTEM_PROMPT),
-          ChatMessage.new("user", "Current state:\n#{user_payload}\n\nRespond with one JSON tool call."),
+          ChatMessage.new("system", Planner.system_prompt(@milestone)),
+          ChatMessage.new("user", Planner.build_user_message(snapshot)),
         ]
 
         attempts = 0
@@ -119,7 +209,7 @@ module RosegoldDragon
         while attempts <= @max_retries
           result = @client.complete(messages)
           begin
-            tool_call = Planner.parse_tool_call(result.content)
+            tool_call = Planner.parse_tool_call(result.content, milestone: @milestone)
             return {tool_call, result}
           rescue ex : ParseError
             last_error = ex
@@ -137,7 +227,7 @@ module RosegoldDragon
         raise last_error || ParseError.new("Failed to parse tool call from LLM response")
       end
 
-      def self.parse_tool_call(raw : String) : ToolCall
+      def self.parse_tool_call(raw : String, milestone : String = "M0") : ToolCall
         candidate = extract_json_string(raw)
         parsed = begin
           JSON.parse(candidate)
@@ -149,7 +239,7 @@ module RosegoldDragon
         raise ParseError.new("Expected a JSON object at top level") unless obj
 
         if tool_calls = obj["tool_calls"]?.try(&.as_a?)
-          return parse_openai_tool_call(tool_calls, obj)
+          return parse_openai_tool_call(tool_calls, obj, milestone)
         end
 
         tool_any = obj["tool"]?
@@ -160,12 +250,13 @@ module RosegoldDragon
         args_hash = extract_args_hash(obj["args"]?, tool)
         reason = extract_reason(obj["reason"]?)
 
-        validate_tool_call(tool, args_hash, reason)
+        validate_tool_call(tool, args_hash, reason, milestone)
       end
 
       private def self.parse_openai_tool_call(
         tool_calls : Array(JSON::Any),
         envelope : Hash(String, JSON::Any),
+        milestone : String,
       ) : ToolCall
         raise ParseError.new("Empty 'tool_calls' array") if tool_calls.empty?
         first = tool_calls[0].as_h?
@@ -192,7 +283,7 @@ module RosegoldDragon
                     end
 
         reason = extract_reason(envelope["reason"]? || envelope["content"]?)
-        validate_tool_call(tool, args_hash, reason)
+        validate_tool_call(tool, args_hash, reason, milestone)
       end
 
       private def self.extract_args_hash(args_any : JSON::Any?, tool : String) : Hash(String, JSON::Any)
@@ -234,9 +325,11 @@ module RosegoldDragon
         tool : String,
         args : Hash(String, JSON::Any),
         reason : String,
+        milestone : String,
       ) : ToolCall
-        unless ALLOWED_TOOLS.includes?(tool)
-          raise ParseError.new("Unknown tool '#{tool}'. Allowed: #{ALLOWED_TOOLS.to_a.sort.join(", ")}")
+        allowed = allowed_tools(milestone)
+        unless allowed.includes?(tool)
+          raise ParseError.new("Unknown tool '#{tool}'. Allowed: #{allowed.to_a.sort.join(", ")}")
         end
 
         normalized = {} of String => JSON::Any
@@ -333,11 +426,93 @@ module RosegoldDragon
           else
             normalized["ticks"] = JSON::Any.new(20_i64)
           end
+        when "mine_ore"
+          reject_unknown_args(args, MINE_ORE_KEYS, "mine_ore")
+          ore = extract_enum_string(args["ore"]?, "ore", "mine_ore", VALID_ORES)
+          count = extract_int_in_range(args["count"]?, "count", "mine_ore", 1_i64..32_i64)
+          normalized["ore"] = JSON::Any.new(ore)
+          normalized["count"] = JSON::Any.new(count)
+        when "collect_fluid"
+          reject_unknown_args(args, COLLECT_FLUID_KEYS, "collect_fluid")
+          fluid = extract_enum_string(args["fluid"]?, "fluid", "collect_fluid", VALID_FLUIDS)
+          normalized["fluid"] = JSON::Any.new(fluid)
+        when "build_portal"
+          reject_unknown_args(args, BUILD_PORTAL_KEYS, "build_portal")
+          if method_any = args["method"]?
+            method = extract_enum_string(method_any, "method", "build_portal", VALID_PORTAL_METHODS)
+            normalized["method"] = JSON::Any.new(method)
+          else
+            normalized["method"] = JSON::Any.new("auto")
+          end
+        when "enter_portal"
+          reject_unknown_args(args, EMPTY_KEYS, "enter_portal")
+        when "nether_travel"
+          reject_unknown_args(args, NETHER_TRAVEL_KEYS, "nether_travel")
+          dir = extract_enum_string(args["direction"]?, "direction", "nether_travel", VALID_CARDINALS)
+          normalized["direction"] = JSON::Any.new(dir)
+
+          if dist_any = args["distance"]?
+            dist = extract_int_in_range(dist_any, "distance", "nether_travel", 16_i64..128_i64)
+            normalized["distance"] = JSON::Any.new(dist)
+          else
+            normalized["distance"] = JSON::Any.new(64_i64)
+          end
+
+          if mode_any = args["mode"]?
+            mode = extract_enum_string(mode_any, "mode", "nether_travel", VALID_NETHER_MODES)
+            normalized["mode"] = JSON::Any.new(mode)
+          else
+            normalized["mode"] = JSON::Any.new("tunnel")
+          end
+        when "fight_blazes"
+          reject_unknown_args(args, FIGHT_BLAZES_KEYS, "fight_blazes")
+          if count_any = args["count"]?
+            count = extract_int_in_range(count_any, "count", "fight_blazes", 1_i64..12_i64)
+            normalized["count"] = JSON::Any.new(count)
+          else
+            normalized["count"] = JSON::Any.new(6_i64)
+          end
+
+          if time_any = args["max_time_s"]?
+            max_time_s = extract_int_in_range(time_any, "max_time_s", "fight_blazes", 30_i64..300_i64)
+            normalized["max_time_s"] = JSON::Any.new(max_time_s)
+          else
+            normalized["max_time_s"] = JSON::Any.new(120_i64)
+          end
+        when "retreat"
+          reject_unknown_args(args, RETREAT_KEYS, "retreat")
+          target = extract_enum_string(args["to"]?, "to", "retreat", VALID_RETREAT_TARGETS)
+          normalized["to"] = JSON::Any.new(target)
         when "eat_food", "build_shelter", "done"
           # No required arguments
         end
 
         ToolCall.new(tool: tool, args: normalized, reason: reason)
+      end
+
+      private def self.reject_unknown_args(
+        args : Hash(String, JSON::Any),
+        allowed : Set(String),
+        tool : String,
+      ) : Nil
+        args.each_key do |key|
+          unless allowed.includes?(key)
+            raise ParseError.new("Unknown arg '#{key}' for tool '#{tool}'")
+          end
+        end
+      end
+
+      private def self.extract_enum_string(
+        val : JSON::Any?,
+        field : String,
+        tool : String,
+        allowed : Set(String),
+      ) : String
+        str = extract_non_empty_string(val, field, tool).downcase
+        unless allowed.includes?(str)
+          raise ParseError.new("Tool '#{tool}' arg '#{field}' must be one of #{allowed.to_a.sort.join(", ")}")
+        end
+        str
       end
 
       private def self.extract_non_empty_string(val : JSON::Any?, field : String, tool : String) : String

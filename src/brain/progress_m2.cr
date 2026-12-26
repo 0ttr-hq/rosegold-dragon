@@ -1,0 +1,382 @@
+require "json"
+require "./memory"
+require "../skills/inventory_mgr"
+
+module RosegoldDragon
+  module Brain
+    module ProgressM2
+      CARDINALS = ["north", "east", "south", "west"]
+
+      enum Stage
+        S0BaseKit
+        S1Iron
+        S2Kit
+        S3Portal
+        S4Enter
+        S5Fortress
+        S6Rods
+        S7Pearls
+
+        def id : String
+          case self
+          when S0BaseKit  then "m2.s0_base_kit"
+          when S1Iron     then "m2.s1_iron"
+          when S2Kit      then "m2.s2_kit"
+          when S3Portal   then "m2.s3_portal"
+          when S4Enter    then "m2.s4_enter"
+          when S5Fortress then "m2.s5_fortress"
+          when S6Rods     then "m2.s6_rods"
+          when S7Pearls   then "m2.s7_pearls"
+          else                 "m2.s0_base_kit"
+          end
+        end
+
+        def short_name : String
+          case self
+          when S0BaseKit  then "S0"
+          when S1Iron     then "S1"
+          when S2Kit      then "S2"
+          when S3Portal   then "S3"
+          when S4Enter    then "S4"
+          when S5Fortress then "S5"
+          when S6Rods     then "S6"
+          when S7Pearls   then "S7"
+          else                 "S0"
+          end
+        end
+      end
+
+      struct Flags
+        property placed_crafting_table : Bool
+        property placed_furnace : Bool
+        property portal_lit : Bool
+        property entered_nether : Bool
+        property gravel_broken : Int32
+        property nether_dir_index : Int32
+        property nether_legs_in_dir : Int32
+        property nearby_obsidian : Bool
+        property nearby_lava : Bool
+        property nearby_gravel : Bool
+        property nearby_passive_food : Bool
+        property nearby_berries : Bool
+        property last_hunt_failed : Bool
+        property offhand_shield : Bool
+
+        def initialize(
+          @placed_crafting_table : Bool = false,
+          @placed_furnace : Bool = false,
+          @portal_lit : Bool = false,
+          @entered_nether : Bool = false,
+          @gravel_broken : Int32 = 0,
+          @nether_dir_index : Int32 = 0,
+          @nether_legs_in_dir : Int32 = 0,
+          @nearby_obsidian : Bool = false,
+          @nearby_lava : Bool = false,
+          @nearby_gravel : Bool = false,
+          @nearby_passive_food : Bool = false,
+          @nearby_berries : Bool = false,
+          @last_hunt_failed : Bool = false,
+          @offhand_shield : Bool = false,
+        )
+        end
+      end
+
+      struct Evaluation
+        getter stage : Stage
+        getter phase : String
+        getter progress : Hash(String, JSON::Any)
+        getter recommended : String
+        getter fallback : String
+        getter goal_text : String
+        getter complete_m2 : Bool
+
+        def initialize(
+          @stage : Stage,
+          @phase : String,
+          @progress : Hash(String, JSON::Any),
+          @recommended : String,
+          @fallback : String,
+          @goal_text : String,
+          @complete_m2 : Bool,
+        )
+        end
+      end
+
+      def self.evaluate(
+        inventory : Hash(String, Int32),
+        dimension : String,
+        memory : Memory,
+        flags : Flags = Flags.new,
+      ) : Evaluation
+        dim = dimension.lchop("minecraft:")
+        in_nether = dim == "the_nether"
+        been_to_nether = in_nether || flags.entered_nether
+
+        has_table = flags.placed_crafting_table || inv_count(inventory, "crafting_table") > 0
+        has_furnace = flags.placed_furnace || inv_count(inventory, "furnace") > 0
+        has_stone_or_better_pick = ["stone_pickaxe", "iron_pickaxe", "diamond_pickaxe", "netherite_pickaxe"].any? do |item|
+          inv_count(inventory, item) > 0
+        end
+        has_sword = ["stone_sword", "iron_sword", "diamond_sword", "netherite_sword"].any? do |item|
+          inv_count(inventory, item) > 0
+        end
+        food_count = Skills::InventoryMgr.total_food_count(inventory)
+        s0_done = has_table && has_furnace && has_stone_or_better_pick && has_sword && food_count >= 8
+
+        has_iron_pick = ["iron_pickaxe", "diamond_pickaxe", "netherite_pickaxe"].any? do |item|
+          inv_count(inventory, item) > 0
+        end
+        has_bucket = ["bucket", "water_bucket", "lava_bucket"].any? { |item| inv_count(inventory, item) > 0 }
+        has_flint_and_steel = inv_count(inventory, "flint_and_steel") > 0
+        has_shield = inv_count(inventory, "shield") > 0 || flags.offhand_shield
+
+        iron_ingots = inv_count(inventory, "iron_ingot")
+        raw_iron = inv_count(inventory, "raw_iron")
+        iron_needed_for_kit = (has_iron_pick ? 0 : 3) + (has_bucket ? 0 : 3) + (has_flint_and_steel ? 0 : 1)
+        s1_done = iron_ingots >= iron_needed_for_kit
+
+        cobble = inv_count(inventory, "cobblestone")
+        flint = inv_count(inventory, "flint")
+        obsidian = inv_count(inventory, "obsidian")
+        water_bucket = inv_count(inventory, "water_bucket")
+        blaze_rods = inv_count(inventory, "blaze_rod")
+        ender_pearls = inv_count(inventory, "ender_pearl")
+
+        s2_done = has_iron_pick && has_bucket && has_flint_and_steel && cobble >= 32
+        s3_done = flags.portal_lit && memory.has?("home_portal")
+        s5_done = memory.has?("fortress")
+
+        dir_idx = flags.nether_dir_index + (flags.nether_legs_in_dir >= 4 ? 1 : 0)
+        cur_dir = CARDINALS[dir_idx % 4]
+        next_dir = CARDINALS[(dir_idx + 1) % 4]
+
+        stage, recommended, fallback, complete_m2 =
+          if been_to_nether && blaze_rods >= 6
+            rec = if ender_pearls >= 16
+                    "done {}"
+                  else
+                    "hunt_mobs {\"mob_type\": \"enderman\", \"count\": #{16 - ender_pearls}}"
+                  end
+            {Stage::S7Pearls, rec, "mine_ore {\"ore\": \"gold\", \"count\": 8}", true}
+          elsif in_nether && s5_done
+            needed_rods = Math.max(1, 6 - blaze_rods)
+            {
+              Stage::S6Rods,
+              "fight_blazes {\"count\": #{needed_rods}, \"max_time_s\": 120}",
+              "eat_food {} or retreat {\"to\": \"cover\"}, or nether_travel {\"direction\": \"#{cur_dir}\", \"distance\": 32, \"mode\": \"surface\"}",
+              false,
+            }
+          elsif in_nether
+            {
+              Stage::S5Fortress,
+              "nether_travel {\"direction\": \"#{cur_dir}\", \"distance\": 64, \"mode\": \"tunnel\"}",
+              "nether_travel {\"direction\": \"#{next_dir}\", \"distance\": 64, \"mode\": \"tunnel\"}",
+              false,
+            }
+          elsif s3_done || flags.portal_lit
+            fb = if wp = memory.get("home_portal")
+                   "move_to {\"x\": #{wp.x}, \"y\": #{wp.y}, \"z\": #{wp.z}} then enter_portal {}"
+                 else
+                   "move_to portal coordinates then enter_portal {}"
+                 end
+            {Stage::S4Enter, "enter_portal {}", fb, false}
+          elsif !s0_done
+            rec = s0_recommended(inventory, has_table, has_furnace, has_stone_or_better_pick, has_sword, food_count, flags)
+            {Stage::S0BaseKit, rec, "explore {\"distance\": 32}", false}
+          elsif !s1_done
+            deficit = iron_needed_for_kit - iron_ingots
+            rec = if raw_iron >= deficit
+                    "smelt_item {\"input\": \"raw_iron\", \"count\": #{deficit}}"
+                  else
+                    "mine_ore {\"ore\": \"iron\", \"count\": #{deficit - raw_iron}}"
+                  end
+            {Stage::S1Iron, rec, "explore {\"distance\": 32} then mine_ore {\"ore\": \"iron\", \"count\": #{deficit}}", false}
+          elsif !s2_done
+            rec = s2_recommended(has_iron_pick, has_bucket, has_flint_and_steel, has_shield, iron_ingots, flint, cobble)
+            {Stage::S2Kit, rec, "explore {\"distance\": 32}", false}
+          else
+            fb = if flags.nearby_obsidian
+                   "build_portal {\"method\": \"repair\"}"
+                 else
+                   "explore {\"distance\": 32}"
+                 end
+            {Stage::S3Portal, "build_portal {\"method\": \"auto\"}", fb, false}
+          end
+
+        progress = build_progress(
+          stage: stage,
+          iron_ingots: iron_ingots,
+          raw_iron: raw_iron,
+          cobble: cobble,
+          portal_lit: flags.portal_lit,
+          in_nether: in_nether,
+          blaze_rods: blaze_rods,
+          ender_pearls: ender_pearls,
+          food_count: food_count,
+          has_stone_pick: has_stone_or_better_pick,
+          has_sword: has_sword,
+          has_furnace: has_furnace,
+          has_iron_pick: has_iron_pick,
+          has_bucket: has_bucket,
+          has_flint_and_steel: has_flint_and_steel,
+          gravel_broken: flags.gravel_broken,
+          obsidian: obsidian,
+          water_bucket: water_bucket,
+          fortress_found: memory.has?("fortress"),
+          spawner_found: memory.has?("spawner"),
+          has_shield: has_shield,
+        )
+
+        goal_text = "M2 #{stage.short_name} (#{stage.id}). Recommended next step: #{recommended}. Fallback: #{fallback}."
+
+        Evaluation.new(
+          stage: stage,
+          phase: stage.id,
+          progress: progress,
+          recommended: recommended,
+          fallback: fallback,
+          goal_text: goal_text,
+          complete_m2: complete_m2,
+        )
+      end
+
+      private def self.inv_count(inv : Hash(String, Int32), item : String) : Int32
+        inv.fetch(item, 0) + inv.fetch("minecraft:#{item}", 0)
+      end
+
+      private def self.s0_recommended(
+        inv : Hash(String, Int32),
+        has_table : Bool,
+        has_furnace : Bool,
+        has_stone_pick : Bool,
+        has_sword : Bool,
+        food_count : Int32,
+        flags : Flags,
+      ) : String
+        logs = Skills::InventoryMgr.total_logs(inv)
+        planks = Skills::InventoryMgr.total_planks(inv)
+        cobble = inv_count(inv, "cobblestone")
+        has_wood_pick = inv_count(inv, "wooden_pickaxe") > 0
+
+        if !has_table && logs == 0 && planks < 4
+          "gather_blocks {\"name\": \"log\", \"count\": 6}"
+        elsif !has_table
+          "craft_item {\"item\": \"crafting_table\"}"
+        elsif !has_stone_pick && !has_wood_pick && cobble < 3
+          if logs == 0 && planks < 3
+            "gather_blocks {\"name\": \"log\", \"count\": 4}"
+          else
+            "craft_item {\"item\": \"wooden_pickaxe\"}"
+          end
+        elsif (!has_stone_pick || !has_sword || !has_furnace) &&
+              cobble < (has_stone_pick ? 0 : 3) + (has_sword ? 0 : 2) + (has_furnace ? 0 : 8)
+          needed = (has_stone_pick ? 0 : 3) + (has_sword ? 0 : 2) + (has_furnace ? 0 : 8) - cobble
+          "gather_blocks {\"name\": \"cobblestone\", \"count\": #{needed}}"
+        elsif !has_stone_pick
+          "craft_item {\"item\": \"stone_pickaxe\"}"
+        elsif !has_sword
+          "craft_item {\"item\": \"stone_sword\"}"
+        elsif !has_furnace
+          "craft_item {\"item\": \"furnace\"}"
+        elsif food_count < 8
+          if flags.nearby_berries
+            "gather_blocks {\"name\": \"sweet_berry_bush\", \"count\": #{Math.max(2, 8 - food_count)}}"
+          elsif flags.nearby_passive_food && !flags.last_hunt_failed
+            "hunt_mobs {\"mob_type\": \"food\", \"count\": 4}"
+          else
+            "explore {\"distance\": 32}"
+          end
+        else
+          "build_shelter {}"
+        end
+      end
+
+      private def self.s2_recommended(
+        has_iron_pick : Bool,
+        has_bucket : Bool,
+        has_flint_and_steel : Bool,
+        has_shield : Bool,
+        iron_ingots : Int32,
+        flint : Int32,
+        cobble : Int32,
+      ) : String
+        if !has_iron_pick
+          "craft_item {\"item\": \"iron_pickaxe\"}"
+        elsif !has_bucket
+          "craft_item {\"item\": \"bucket\"}"
+        elsif !has_flint_and_steel && flint == 0
+          "gather_blocks {\"name\": \"gravel\", \"count\": 4}"
+        elsif !has_flint_and_steel
+          "craft_item {\"item\": \"flint_and_steel\"}"
+        elsif !has_shield && iron_ingots >= 1
+          "craft_item {\"item\": \"shield\"}"
+        elsif cobble < 32
+          "gather_blocks {\"name\": \"cobblestone\", \"count\": #{32 - cobble}}"
+        else
+          "build_portal {\"method\": \"auto\"}"
+        end
+      end
+
+      private def self.build_progress(
+        *,
+        stage : Stage,
+        iron_ingots : Int32,
+        raw_iron : Int32,
+        cobble : Int32,
+        portal_lit : Bool,
+        in_nether : Bool,
+        blaze_rods : Int32,
+        ender_pearls : Int32,
+        food_count : Int32,
+        has_stone_pick : Bool,
+        has_sword : Bool,
+        has_furnace : Bool,
+        has_iron_pick : Bool,
+        has_bucket : Bool,
+        has_flint_and_steel : Bool,
+        gravel_broken : Int32,
+        obsidian : Int32,
+        water_bucket : Int32,
+        fortress_found : Bool,
+        spawner_found : Bool,
+        has_shield : Bool,
+      ) : Hash(String, JSON::Any)
+        map = {
+          "stage"       => JSON::Any.new(stage.short_name),
+          "iron_ingot"  => JSON::Any.new(iron_ingots.to_i64),
+          "raw_iron"    => JSON::Any.new(raw_iron.to_i64),
+          "cobblestone" => JSON::Any.new(cobble.to_i64),
+          "portal_lit"  => JSON::Any.new(portal_lit),
+          "in_nether"   => JSON::Any.new(in_nether),
+          "blaze_rod"   => JSON::Any.new(blaze_rods.to_i64),
+          "ender_pearl" => JSON::Any.new(ender_pearls.to_i64),
+        }
+
+        case stage
+        when Stage::S0BaseKit
+          map["food"] = JSON::Any.new(food_count.to_i64)
+          map["stone_pickaxe"] = JSON::Any.new(has_stone_pick)
+          map["stone_sword"] = JSON::Any.new(has_sword)
+          map["furnace"] = JSON::Any.new(has_furnace)
+        when Stage::S1Iron, Stage::S2Kit
+          map["iron_pickaxe"] = JSON::Any.new(has_iron_pick)
+          map["bucket"] = JSON::Any.new(has_bucket)
+          map["flint_and_steel"] = JSON::Any.new(has_flint_and_steel)
+          map["gravel_broken"] = JSON::Any.new(gravel_broken.to_i64)
+        when Stage::S3Portal, Stage::S4Enter
+          map["obsidian"] = JSON::Any.new(obsidian.to_i64)
+          map["flint_and_steel"] = JSON::Any.new(has_flint_and_steel)
+          map["bucket"] = JSON::Any.new(has_bucket)
+          map["water_bucket"] = JSON::Any.new(water_bucket.to_i64)
+        else
+          map["fortress_found"] = JSON::Any.new(fortress_found)
+          map["spawner_found"] = JSON::Any.new(spawner_found)
+          map["shield"] = JSON::Any.new(has_shield)
+          map["food"] = JSON::Any.new(food_count.to_i64)
+        end
+
+        map
+      end
+    end
+  end
+end
