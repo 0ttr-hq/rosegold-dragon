@@ -30,7 +30,7 @@ describe RosegoldDragon::Brain::ProgressM2 do
     mine_res.fallback.should contain("explore")
     mine_res.progress.size.should be <= 12
 
-    smelt_inv = base_m2_inv.merge({"raw_iron" => 7})
+    smelt_inv = base_m2_inv.merge({"raw_iron" => 7, "coal" => 2})
     smelt_res = RosegoldDragon::Brain::ProgressM2.evaluate(smelt_inv, "minecraft:overworld", mem)
     smelt_res.stage.should eq(RosegoldDragon::Brain::ProgressM2::Stage::S1Iron)
     smelt_res.recommended.should contain("smelt_item")

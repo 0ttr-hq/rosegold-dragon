@@ -15,6 +15,114 @@ module RosegoldDragon
       STATION_BLOCKS      = Set{"crafting_table", "furnace"}
       CARDINAL_XZ         = [{1, 0}, {0, 1}, {-1, 0}, {0, -1}]
 
+      CRAFTED_ITEM_NAMES = Set{
+        "stick",
+        "sticks",
+        "planks",
+        "any_planks",
+        "wooden_pickaxe",
+        "stone_pickaxe",
+        "iron_pickaxe",
+        "diamond_pickaxe",
+        "wooden_sword",
+        "stone_sword",
+        "iron_sword",
+        "diamond_sword",
+        "wooden_axe",
+        "stone_axe",
+        "iron_axe",
+        "wooden_shovel",
+        "stone_shovel",
+        "iron_shovel",
+        "bucket",
+        "flint_and_steel",
+        "shield",
+        "torch",
+      }
+
+      SMELTED_ITEM_NAMES = Set{
+        "iron_ingot",
+        "gold_ingot",
+        "copper_ingot",
+        "charcoal",
+        "cooked_beef",
+        "cooked_porkchop",
+        "cooked_mutton",
+        "cooked_chicken",
+        "cooked_salmon",
+        "cooked_cod",
+        "cooked_rabbit",
+        "baked_potato",
+        "glass",
+      }
+
+      ORE_DROP_NAMES = Set{"raw_iron", "raw_gold", "diamond"}
+
+      MOB_DROP_NAMES = Set{
+        "ender_pearl",
+        "beef",
+        "porkchop",
+        "mutton",
+        "chicken",
+        "leather",
+        "feather",
+      }
+
+      FLUID_BUCKET_NAMES = Set{"water_bucket", "lava_bucket"}
+
+      struct TargetResolution
+        getter ok : Bool
+        getter search_blocks : Array(String)
+        getter inv_key : String
+        getter any_log : Bool
+        getter want_cobble : Bool
+        getter needs_pickaxe : Bool
+        getter error : String?
+
+        def initialize(
+          @ok : Bool,
+          @search_blocks : Array(String) = [] of String,
+          @inv_key : String = "",
+          @any_log : Bool = false,
+          @want_cobble : Bool = false,
+          @needs_pickaxe : Bool = false,
+          @error : String? = nil,
+        )
+        end
+      end
+
+      def self.resolve_target(name : String) : TargetResolution
+        clean = name.lchop("minecraft:").strip.downcase
+        case clean
+        when "log", "any_log"
+          TargetResolution.new(true, InventoryMgr::WOOD_LOGS, "log", any_log: true)
+        when "cobblestone", "stone"
+          TargetResolution.new(true, ["stone", "cobblestone"], "cobblestone", want_cobble: true, needs_pickaxe: true)
+        when "coal", "coal_ore", "deepslate_coal_ore"
+          TargetResolution.new(true, ["coal_ore", "deepslate_coal_ore"], "coal", needs_pickaxe: true)
+        when "sweet_berry_bush", "sweet_berries"
+          TargetResolution.new(true, ["sweet_berry_bush"], "sweet_berries")
+        when "blaze_rod"
+          TargetResolution.new(false, error: "blaze_rod is dropped by blazes: call fight_blazes")
+        when "flint"
+          TargetResolution.new(false, error: "flint drops from gravel: call gather_blocks with name \"gravel\"")
+        else
+          if CRAFTED_ITEM_NAMES.includes?(clean)
+            TargetResolution.new(false, error: "#{clean} is crafted: call craft_item")
+          elsif SMELTED_ITEM_NAMES.includes?(clean)
+            TargetResolution.new(false, error: "#{clean} is smelted: call smelt_item")
+          elsif ORE_DROP_NAMES.includes?(clean)
+            TargetResolution.new(false, error: "#{clean} is mined from ore: call mine_ore")
+          elsif MOB_DROP_NAMES.includes?(clean)
+            TargetResolution.new(false, error: "#{clean} is a mob drop: call hunt_mobs")
+          elsif FLUID_BUCKET_NAMES.includes?(clean)
+            TargetResolution.new(false, error: "#{clean} is collected from fluid: call collect_fluid")
+          else
+            TargetResolution.new(true, [clean], clean)
+          end
+        end
+      end
+
       struct CandidateBlock
         getter name : String
         getter pos : Nav::BlockPos
@@ -136,27 +244,21 @@ module RosegoldDragon
           trace : Telemetry::Trace? = nil,
           seal_staircase : Bool = false,
         ) : ToolExecution
-          clean = name.lchop("minecraft:")
-          any_log = clean == "log" || clean == "any_log"
-          want_cobble = clean == "cobblestone" || clean == "stone"
-          want_berries = clean == "sweet_berry_bush" || clean == "sweet_berries"
-          inv_key = if want_cobble
-                      "cobblestone"
-                    elsif want_berries
-                      "sweet_berries"
-                    else
-                      clean
-                    end
+          clean = name.lchop("minecraft:").strip.downcase
+          resolved = resolve_target(clean)
+          unless resolved.ok
+            err = resolved.error || "#{clean} is not a gatherable block"
+            return ToolExecution.new(false, err, {
+              "block_name"  => JSON::Any.new(clean),
+              "stop_reason" => JSON::Any.new("not_a_block"),
+            })
+          end
 
-          search_blocks = if any_log
-                            InventoryMgr::WOOD_LOGS
-                          elsif want_cobble
-                            ["stone", "cobblestone"]
-                          elsif want_berries
-                            ["sweet_berry_bush"]
-                          else
-                            [clean]
-                          end
+          any_log = resolved.any_log
+          want_cobble = resolved.want_cobble
+          needs_pickaxe = resolved.needs_pickaxe
+          inv_key = resolved.inv_key
+          search_blocks = resolved.search_blocks
 
           inv_before = count_target(bot, inv_key, any_log)
           target_total = inv_before + count
@@ -246,7 +348,7 @@ module RosegoldDragon
             end
 
             InventoryMgr.equip_best_tool(bot, target_cand.name)
-            if want_cobble
+            if needs_pickaxe
               unless ensure_pickaxe_equipped(bot)
                 stop_reason = "no_pickaxe"
                 break

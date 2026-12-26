@@ -3,6 +3,7 @@ require "./memory"
 require "../nav/world_view"
 require "../nav/hazards"
 require "../skills/inventory_mgr"
+require "../skills/craft_smelt"
 
 module RosegoldDragon
   module Brain
@@ -255,13 +256,17 @@ module RosegoldDragon
           elsif !s1_done
             deficit = iron_needed_for_kit - iron_ingots
             rec = if raw_iron >= deficit
-                    "smelt_item {\"input\": \"raw_iron\", \"count\": #{deficit}}"
+                    if Skills::Smelt.has_fuel?(inventory)
+                      "smelt_item {\"input\": \"raw_iron\", \"count\": #{deficit}}"
+                    else
+                      "gather_blocks {\"name\": \"log\", \"count\": 4}"
+                    end
                   else
                     "mine_ore {\"ore\": \"iron\", \"count\": #{deficit - raw_iron}}"
                   end
             {Stage::S1Iron, rec, "#{exp_step} then mine_ore {\"ore\": \"iron\", \"count\": #{deficit}}", false}
           elsif !s2_done
-            rec = s2_recommended(has_iron_pick, has_bucket, has_flint_and_steel, has_shield, iron_ingots, flint, cobble)
+            rec = s2_recommended(inventory, has_iron_pick, has_bucket, has_flint_and_steel, has_shield, iron_ingots, flint, cobble)
             {Stage::S2Kit, rec, exp_step, false}
           else
             fb = if flags.nearby_obsidian
@@ -498,6 +503,18 @@ module RosegoldDragon
         end
       end
 
+      private def self.craft_or_gather_wood(
+        item : String,
+        inv : Hash(String, Int32),
+        needs_table_wood : Bool = false,
+      ) : String
+        if Skills::Craft.logs_needed_for(item, 1, inv, needs_table_wood: needs_table_wood) > 0
+          "gather_blocks {\"name\": \"log\", \"count\": 4}"
+        else
+          "craft_item {\"item\": \"#{item}\"}"
+        end
+      end
+
       private def self.s0_recommended(
         inv : Hash(String, Int32),
         has_table : Bool,
@@ -513,29 +530,26 @@ module RosegoldDragon
         if !has_table && logs == 0 && planks < 4
           "gather_blocks {\"name\": \"log\", \"count\": 6}"
         elsif !has_table
-          "craft_item {\"item\": \"crafting_table\"}"
+          craft_or_gather_wood("crafting_table", inv)
         elsif !has_stone_pick && !has_wood_pick && cobble < 3
-          if logs == 0 && planks < 3
-            "gather_blocks {\"name\": \"log\", \"count\": 4}"
-          else
-            "craft_item {\"item\": \"wooden_pickaxe\"}"
-          end
+          craft_or_gather_wood("wooden_pickaxe", inv)
         elsif (!has_stone_pick || !has_sword || !has_furnace) &&
               cobble < (has_stone_pick ? 0 : 3) + (has_sword ? 0 : 2) + (has_furnace ? 0 : 8)
           needed = Math.min(64, (has_stone_pick ? 0 : 3) + (has_sword ? 0 : 2) + (has_furnace ? 0 : 8) - cobble + 4)
           "gather_blocks {\"name\": \"cobblestone\", \"count\": #{needed}}"
         elsif !has_stone_pick
-          "craft_item {\"item\": \"stone_pickaxe\"}"
+          craft_or_gather_wood("stone_pickaxe", inv)
         elsif !has_sword
-          "craft_item {\"item\": \"stone_sword\"}"
+          craft_or_gather_wood("stone_sword", inv)
         elsif !has_furnace
-          "craft_item {\"item\": \"furnace\"}"
+          craft_or_gather_wood("furnace", inv)
         else
           "build_shelter {}"
         end
       end
 
       private def self.s2_recommended(
+        inv : Hash(String, Int32),
         has_iron_pick : Bool,
         has_bucket : Bool,
         has_flint_and_steel : Bool,
@@ -543,17 +557,18 @@ module RosegoldDragon
         iron_ingots : Int32,
         flint : Int32,
         cobble : Int32,
+        needs_table_wood : Bool = false,
       ) : String
         if !has_iron_pick
-          "craft_item {\"item\": \"iron_pickaxe\"}"
+          craft_or_gather_wood("iron_pickaxe", inv, needs_table_wood: needs_table_wood)
         elsif !has_bucket
-          "craft_item {\"item\": \"bucket\"}"
+          craft_or_gather_wood("bucket", inv, needs_table_wood: needs_table_wood)
         elsif !has_flint_and_steel && flint == 0
           "gather_blocks {\"name\": \"gravel\", \"count\": 4}"
         elsif !has_flint_and_steel
-          "craft_item {\"item\": \"flint_and_steel\"}"
+          craft_or_gather_wood("flint_and_steel", inv, needs_table_wood: needs_table_wood)
         elsif !has_shield && iron_ingots >= 1
-          "craft_item {\"item\": \"shield\"}"
+          craft_or_gather_wood("shield", inv, needs_table_wood: needs_table_wood)
         elsif cobble < 32
           "gather_blocks {\"name\": \"cobblestone\", \"count\": #{Math.min(64, 32 - cobble + 4)}}"
         else

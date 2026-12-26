@@ -170,6 +170,7 @@ module RosegoldDragon
       end
 
       def self.resolve_item_name(clean : String, inv : Hash(String, Int32)) : String
+        return "stick" if clean == "sticks"
         return clean unless clean == "planks" || clean == "any_planks"
         if log = InventoryMgr.any_log_in(inv)
           return InventoryMgr.log_to_planks(log)
@@ -185,10 +186,11 @@ module RosegoldDragon
       end
 
       def self.required_ingredients(item : String, count : Int32, inv : Hash(String, Int32)) : Hash(String, Int32)
-        pattern = pattern_for(item, inv)
+        resolved = resolve_item_name(item.lchop("minecraft:"), inv)
+        pattern = pattern_for(resolved, inv)
         return {} of String => Int32 unless pattern
 
-        batches = placements_for(item, count)
+        batches = placements_for(resolved, count)
         req = Hash(String, Int32).new(0)
         pattern.each do |row|
           row.each do |cell|
@@ -199,15 +201,43 @@ module RosegoldDragon
         req
       end
 
+      def self.logs_needed_for(
+        item : String,
+        count : Int32,
+        inv : Hash(String, Int32),
+        needs_table_wood : Bool = false,
+      ) : Int32
+        norm_inv = Hash(String, Int32).new(0)
+        inv.each do |k, v|
+          norm_inv[k.lchop("minecraft:")] += v if v > 0
+        end
+
+        resolved = resolve_item_name(item.lchop("minecraft:"), norm_inv)
+        req = required_ingredients(resolved, count, norm_inv)
+        req_sticks = req.fetch("stick", 0)
+        req_planks = req.sum { |k, v| k.ends_with?("_planks") ? v : 0 }
+        req_planks += 4 if needs_table_wood && requires_table?(resolved)
+        req_logs = req.sum { |k, v| k.ends_with?("_log") ? v : 0 }
+
+        missing_sticks = Math.max(0, req_sticks - norm_inv.fetch("stick", 0))
+        planks_for_sticks = missing_sticks > 0 ? ((missing_sticks + 3) // 4) * 2 : 0
+        missing_planks = Math.max(0, req_planks + planks_for_sticks - InventoryMgr.total_planks(norm_inv))
+        logs_for_planks = missing_planks > 0 ? (missing_planks + 3) // 4 : 0
+        Math.max(0, req_logs + logs_for_planks - InventoryMgr.total_logs(norm_inv))
+      end
+
       def self.missing_ingredients(item : String, count : Int32, inv : Hash(String, Int32)) : Hash(String, {Int32, Int32})
+        resolved = resolve_item_name(item.lchop("minecraft:"), inv)
         missing = {} of String => {Int32, Int32}
-        required_ingredients(item, count, inv).each do |ing, need|
+        required_ingredients(resolved, count, inv).each do |ing, need|
           have = inv.fetch(ing, 0)
           if have < need && ing.ends_with?("_planks")
             if alt = InventoryMgr.best_plank_in(inv)
               alt_have = inv.fetch(alt, 0)
               have = alt_have if alt_have > have
             end
+            total_have = InventoryMgr.total_planks(inv)
+            have = total_have if total_have > have
           end
           missing[ing] = {have, need} if have < need
         end
@@ -232,53 +262,32 @@ module RosegoldDragon
       end
 
       private def self.ensure_intermediates(bot, target : String, count : Int32) : Nil
-        needed_planks = 0
-        needed_sticks = 0
-
-        case target
-        when "crafting_table"
-          needed_planks = 4 * count
-        when "stick"
-          needed_planks = 2 * Math.max(1, (count + 3) // 4)
-        when "wooden_pickaxe", "wooden_axe"
-          needed_planks = 3 * count
-          needed_sticks = 2 * count
-        when "wooden_sword"
-          needed_planks = 2 * count
-          needed_sticks = 1 * count
-        when "wooden_shovel"
-          needed_planks = 1 * count
-          needed_sticks = 2 * count
-        when "stone_pickaxe", "stone_axe", "iron_pickaxe", "iron_axe", "diamond_pickaxe", "diamond_axe"
-          needed_sticks = 2 * count
-        when "stone_sword", "iron_sword", "diamond_sword"
-          needed_sticks = 1 * count
-        when "stone_shovel", "iron_shovel", "diamond_shovel"
-          needed_sticks = 2 * count
-        when "chest"
-          needed_planks = 8 * count
-        when "shield"
-          needed_planks = 6 * count
-        when "torch"
-          needed_sticks = Math.max(1, (count + 3) // 4)
-        end
-
-        # Sticks themselves need planks if we don't have enough sticks
         inv = InventoryMgr.snapshot_inventory(bot)
+        req = required_ingredients(target, count, inv)
+        needed_planks = req.sum { |k, v| k.ends_with?("_planks") ? v : 0 }
+        needed_sticks = req.fetch("stick", 0)
+
+        # Sticks themselves need planks if we do not have enough sticks.
         missing_sticks = Math.max(0, needed_sticks - inv.fetch("stick", 0))
         if missing_sticks > 0
           stick_batches = (missing_sticks + 3) // 4
           needed_planks += stick_batches * 2
         end
 
-        # Craft missing planks from available logs in 2x2 inventory
+        # Craft missing planks from available logs in 2x2 inventory.
         if needed_planks > 0
           inv = InventoryMgr.snapshot_inventory(bot)
           have_planks = InventoryMgr.total_planks(inv)
-          if have_planks < needed_planks
-            missing_planks = needed_planks - have_planks
-            batches_needed = (missing_planks + 3) // 4
-            InventoryMgr::WOOD_LOGS.each do |log_name|
+          best_plank = InventoryMgr.best_plank_in(inv)
+          best_plank_count = best_plank ? inv.fetch(best_plank, 0) : 0
+          if have_planks < needed_planks || best_plank_count < needed_planks
+            deficit = Math.max(needed_planks - have_planks, needed_planks - best_plank_count)
+            batches_needed = (deficit + 3) // 4
+            preferred_log = best_plank ? InventoryMgr.planks_to_log(best_plank) : nil
+            ordered_logs = InventoryMgr::WOOD_LOGS.sort_by do |log_name|
+              {log_name == preferred_log ? 0 : 1, -bot.inventory.count(log_name), log_name}
+            end
+            ordered_logs.each do |log_name|
               break if batches_needed <= 0
               avail = bot.inventory.count(log_name)
               next if avail <= 0
@@ -290,7 +299,7 @@ module RosegoldDragon
           end
         end
 
-        # Craft missing sticks from available planks in 2x2 inventory
+        # Craft missing sticks from available planks in 2x2 inventory.
         if needed_sticks > 0
           have_sticks = bot.inventory.count("stick")
           if have_sticks < needed_sticks
@@ -337,114 +346,154 @@ module RosegoldDragon
         end
       {% end %}
 
+      private def self.pick_planks(inv : Hash(String, Int32), needed : Int32) : Array(String)
+        if best = InventoryMgr.best_plank_in(inv)
+          return Array.new(needed, best) if inv.fetch(best, 0) >= needed
+        end
+
+        picked = [] of String
+        InventoryMgr::WOOD_PLANKS.each do |p|
+          avail = inv.fetch(p, 0)
+          next if avail <= 0
+          take = Math.min(avail, needed - picked.size)
+          take.times { picked << p }
+          break if picked.size >= needed
+        end
+
+        fallback = InventoryMgr.best_plank_in(inv) || "oak_planks"
+        while picked.size < needed
+          picked << fallback
+        end
+        picked
+      end
+
       def self.pattern_for(item : String, inv : Hash(String, Int32)) : Array(Array(String?))?
+        resolved = resolve_item_name(item.lchop("minecraft:"), inv)
         plank = InventoryMgr.best_plank_in(inv) || "oak_planks"
 
-        if item.ends_with?("_planks")
-          log = InventoryMgr.planks_to_log(item)
+        if resolved.ends_with?("_planks")
+          log = InventoryMgr.planks_to_log(resolved)
           return [[log.as(String?)]]
         end
 
-        case item
-        when "stick"
-          [[plank.as(String?)], [plank.as(String?)]]
-        when "crafting_table"
-          [
-            [plank.as(String?), plank.as(String?)],
-            [plank.as(String?), plank.as(String?)],
-          ]
-        when "wooden_pickaxe"
-          [
-            [plank.as(String?), plank.as(String?), plank.as(String?)],
-            [nil, "stick".as(String?), nil],
-            [nil, "stick".as(String?), nil],
-          ]
-        when "wooden_sword"
-          [
-            [plank.as(String?)],
-            [plank.as(String?)],
-            ["stick".as(String?)],
-          ]
-        when "wooden_axe"
-          [
-            [plank.as(String?), plank.as(String?), nil],
-            [plank.as(String?), "stick".as(String?), nil],
-            [nil, "stick".as(String?), nil],
-          ]
-        when "wooden_shovel"
-          [
-            [plank.as(String?)],
-            ["stick".as(String?)],
-            ["stick".as(String?)],
-          ]
-        when "stone_pickaxe"
-          [
-            ["cobblestone".as(String?), "cobblestone".as(String?), "cobblestone".as(String?)],
-            [nil, "stick".as(String?), nil],
-            [nil, "stick".as(String?), nil],
-          ]
-        when "stone_sword"
-          [
-            ["cobblestone".as(String?)],
-            ["cobblestone".as(String?)],
-            ["stick".as(String?)],
-          ]
-        when "stone_axe"
-          [
-            ["cobblestone".as(String?), "cobblestone".as(String?), nil],
-            ["cobblestone".as(String?), "stick".as(String?), nil],
-            [nil, "stick".as(String?), nil],
-          ]
-        when "stone_shovel"
-          [
-            ["cobblestone".as(String?)],
-            ["stick".as(String?)],
-            ["stick".as(String?)],
-          ]
-        when "iron_pickaxe"
-          [
-            ["iron_ingot".as(String?), "iron_ingot".as(String?), "iron_ingot".as(String?)],
-            [nil, "stick".as(String?), nil],
-            [nil, "stick".as(String?), nil],
-          ]
-        when "iron_sword"
-          [
-            ["iron_ingot".as(String?)],
-            ["iron_ingot".as(String?)],
-            ["stick".as(String?)],
-          ]
-        when "furnace"
-          [
-            ["cobblestone".as(String?), "cobblestone".as(String?), "cobblestone".as(String?)],
-            ["cobblestone".as(String?), nil, "cobblestone".as(String?)],
-            ["cobblestone".as(String?), "cobblestone".as(String?), "cobblestone".as(String?)],
-          ]
-        when "chest"
-          [
-            [plank.as(String?), plank.as(String?), plank.as(String?)],
-            [plank.as(String?), nil, plank.as(String?)],
-            [plank.as(String?), plank.as(String?), plank.as(String?)],
-          ]
-        when "torch"
-          fuel = inv.fetch("coal", 0) > 0 ? "coal" : "charcoal"
-          [[fuel.as(String?)], ["stick".as(String?)]]
-        when "bucket"
-          [
-            ["iron_ingot".as(String?), nil, "iron_ingot".as(String?)],
-            [nil, "iron_ingot".as(String?), nil],
-          ]
-        when "flint_and_steel"
-          [
-            ["iron_ingot".as(String?), "flint".as(String?)],
-          ]
-        when "shield"
-          [
-            [plank.as(String?), "iron_ingot".as(String?), plank.as(String?)],
-            [plank.as(String?), plank.as(String?), plank.as(String?)],
-            [nil, plank.as(String?), nil],
-          ]
-        else
-          nil
+        raw_pattern = case resolved
+                      when "stick"
+                        [[plank.as(String?)], [plank.as(String?)]]
+                      when "crafting_table"
+                        [
+                          [plank.as(String?), plank.as(String?)],
+                          [plank.as(String?), plank.as(String?)],
+                        ]
+                      when "wooden_pickaxe"
+                        [
+                          [plank.as(String?), plank.as(String?), plank.as(String?)],
+                          [nil, "stick".as(String?), nil],
+                          [nil, "stick".as(String?), nil],
+                        ]
+                      when "wooden_sword"
+                        [
+                          [plank.as(String?)],
+                          [plank.as(String?)],
+                          ["stick".as(String?)],
+                        ]
+                      when "wooden_axe"
+                        [
+                          [plank.as(String?), plank.as(String?), nil],
+                          [plank.as(String?), "stick".as(String?), nil],
+                          [nil, "stick".as(String?), nil],
+                        ]
+                      when "wooden_shovel"
+                        [
+                          [plank.as(String?)],
+                          ["stick".as(String?)],
+                          ["stick".as(String?)],
+                        ]
+                      when "stone_pickaxe"
+                        [
+                          ["cobblestone".as(String?), "cobblestone".as(String?), "cobblestone".as(String?)],
+                          [nil, "stick".as(String?), nil],
+                          [nil, "stick".as(String?), nil],
+                        ]
+                      when "stone_sword"
+                        [
+                          ["cobblestone".as(String?)],
+                          ["cobblestone".as(String?)],
+                          ["stick".as(String?)],
+                        ]
+                      when "stone_axe"
+                        [
+                          ["cobblestone".as(String?), "cobblestone".as(String?), nil],
+                          ["cobblestone".as(String?), "stick".as(String?), nil],
+                          [nil, "stick".as(String?), nil],
+                        ]
+                      when "stone_shovel"
+                        [
+                          ["cobblestone".as(String?)],
+                          ["stick".as(String?)],
+                          ["stick".as(String?)],
+                        ]
+                      when "iron_pickaxe"
+                        [
+                          ["iron_ingot".as(String?), "iron_ingot".as(String?), "iron_ingot".as(String?)],
+                          [nil, "stick".as(String?), nil],
+                          [nil, "stick".as(String?), nil],
+                        ]
+                      when "iron_sword"
+                        [
+                          ["iron_ingot".as(String?)],
+                          ["iron_ingot".as(String?)],
+                          ["stick".as(String?)],
+                        ]
+                      when "furnace"
+                        [
+                          ["cobblestone".as(String?), "cobblestone".as(String?), "cobblestone".as(String?)],
+                          ["cobblestone".as(String?), nil, "cobblestone".as(String?)],
+                          ["cobblestone".as(String?), "cobblestone".as(String?), "cobblestone".as(String?)],
+                        ]
+                      when "chest"
+                        [
+                          [plank.as(String?), plank.as(String?), plank.as(String?)],
+                          [plank.as(String?), nil, plank.as(String?)],
+                          [plank.as(String?), plank.as(String?), plank.as(String?)],
+                        ]
+                      when "torch"
+                        fuel = inv.fetch("coal", 0) > 0 ? "coal" : "charcoal"
+                        [[fuel.as(String?)], ["stick".as(String?)]]
+                      when "bucket"
+                        [
+                          ["iron_ingot".as(String?), nil, "iron_ingot".as(String?)],
+                          [nil, "iron_ingot".as(String?), nil],
+                        ]
+                      when "flint_and_steel"
+                        [
+                          ["iron_ingot".as(String?), "flint".as(String?)],
+                        ]
+                      when "shield"
+                        [
+                          [plank.as(String?), "iron_ingot".as(String?), plank.as(String?)],
+                          [plank.as(String?), plank.as(String?), plank.as(String?)],
+                          [nil, plank.as(String?), nil],
+                        ]
+                      else
+                        nil
+                      end
+        return nil unless raw_pattern
+
+        plank_slots = raw_pattern.sum { |row| row.count { |cell| cell && cell.ends_with?("_planks") } }
+        return raw_pattern if plank_slots == 0 || inv.fetch(plank, 0) >= plank_slots
+
+        chosen = pick_planks(inv, plank_slots)
+        idx = 0
+        raw_pattern.map do |row|
+          row.map do |cell|
+            if cell && cell.ends_with?("_planks")
+              replacement = chosen[idx]
+              idx += 1
+              replacement.as(String?)
+            else
+              cell
+            end
+          end
         end
       end
 
@@ -647,10 +696,24 @@ module RosegoldDragon
 
       def self.pick_fuel(inv : Hash(String, Int32), requested : String = "auto") : String?
         clean = requested.lchop("minecraft:").strip
-        if !clean.empty? && clean != "auto"
-          return clean if inv.fetch(clean, 0) > 0
+        norm_inv = Hash(String, Int32).new(0)
+        inv.each do |k, v|
+          norm_inv[k.lchop("minecraft:")] += v if v > 0
         end
-        FUEL_PRIORITY.find { |f| inv.fetch(f, 0) > 0 }
+
+        if !clean.empty? && clean != "auto"
+          have = norm_inv.fetch(clean, 0)
+          min_needed = clean == "stick" ? 2 : 1
+          return clean if have >= min_needed
+        end
+        FUEL_PRIORITY.find do |f|
+          min_needed = f == "stick" ? 2 : 1
+          norm_inv.fetch(f, 0) >= min_needed
+        end
+      end
+
+      def self.has_fuel?(inv : Hash(String, Int32)) : Bool
+        !pick_fuel(inv).nil?
       end
 
       def self.fuel_needed_for(fuel : String, count : Int32) : Int32
