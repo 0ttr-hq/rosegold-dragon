@@ -35,6 +35,22 @@ module RosegoldDragon
         inv = InventoryMgr.snapshot_inventory(bot)
         resolved = resolve_item_name(item_name.lchop("minecraft:"), inv)
 
+        if duplicate_station_held?(resolved, inv)
+          have = inv.fetch(resolved, 0) + inv.fetch("minecraft:#{resolved}", 0)
+          return ToolExecution.new(
+            true,
+            "Already have #{have}x #{resolved} in inventory; skipped duplicate craft",
+            {
+              "item"            => JSON::Any.new(resolved),
+              "requested"       => JSON::Any.new(count.to_i64),
+              "crafted"         => JSON::Any.new(0_i64),
+              "inventory_after" => JSON::Any.new(have.to_i64),
+              "placed_table"    => JSON::Any.new(false),
+              "skipped_dup"     => JSON::Any.new(true),
+            },
+          )
+        end
+
         # Auto-craft missing intermediate planks and sticks in 2x2 inventory
         ensure_intermediates(bot, resolved, count)
 
@@ -179,6 +195,12 @@ module RosegoldDragon
           return plank
         end
         "oak_planks"
+      end
+
+      def self.duplicate_station_held?(item : String, inv : Hash(String, Int32)) : Bool
+        clean = item.lchop("minecraft:")
+        return false unless clean == "crafting_table" || clean == "furnace"
+        (inv.fetch(clean, 0) + inv.fetch("minecraft:#{clean}", 0)) > 0
       end
 
       def self.requires_table?(item : String) : Bool
@@ -750,12 +772,27 @@ module RosegoldDragon
           return ToolExecution.new(false, "Cannot smelt #{clean_input}: no fuel in inventory")
         end
 
+        {% if @top_level.has_constant?("Rosegold") %}
+          if bot.find_block("furnace", radius: 16).nil? && bot.inventory.count("furnace") == 0 && bot.inventory.count("cobblestone") >= 8
+            Craft.run(bot, "furnace", 1, trace, pickup_station: pickup_station)
+          end
+        {% end %}
+
         furnace_pos, placed_furnace = Craft.find_or_place_station(bot, "furnace", trace)
+        {% if @top_level.has_constant?("Rosegold") %}
+          if furnace_pos && !Craft.navigate_near(bot, furnace_pos, trace)
+            if bot.inventory.count("furnace") == 0 && bot.inventory.count("cobblestone") >= 8
+              Craft.run(bot, "furnace", 1, trace, pickup_station: pickup_station)
+            end
+            if local_pos = Craft.place_station_nearby(bot, "furnace", allow_clear: true)
+              furnace_pos = local_pos
+              placed_furnace = true
+            end
+          end
+        {% end %}
         unless furnace_pos
           return ToolExecution.new(false, "Cannot smelt #{clean_input}: no furnace nearby or in inventory")
         end
-
-        Craft.navigate_near(bot, furnace_pos, trace)
 
         smelt_qty = Math.min(count, have_input)
         fuel_qty = Math.min(fuel_needed_for(resolved_fuel, smelt_qty), inv.fetch(resolved_fuel, 0))

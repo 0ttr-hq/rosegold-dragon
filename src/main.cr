@@ -78,6 +78,7 @@ module RosegoldDragon
       @deaths = 0
       @death_recovery_attempts = 0
       @last_death_drowning = false
+      @passed_s0 = false
       @last_tool_noop = false
       @turns_in_stage = 0
       @recent_tool_failures = 0
@@ -126,6 +127,7 @@ module RosegoldDragon
         @deaths += 1
         @placed_crafting_table = false
         @placed_furnace = false
+        @passed_s0 = false
         @death_at = Time.instant
         @death_recovery_attempts = 0
         loc = bot.location.block
@@ -197,6 +199,7 @@ module RosegoldDragon
           other_entities = [] of Brain::NearbyEntity
           if milestone_norm == "M2"
             eval_m2 = evaluate_m2(bot)
+            @passed_s0 = eval_m2.stage != Brain::ProgressM2::Stage::S0BaseKit
             if @current_stage == eval_m2.stage
               @turns_in_stage += 1
             else
@@ -531,6 +534,7 @@ module RosegoldDragon
         death_recovery_attempts: @death_recovery_attempts,
         death_cause_drowning: @last_death_drowning,
         death_waypoint_hazardous: death_waypoint_hazardous,
+        passed_s0: @passed_s0,
         explore_direction: Brain::ExploreSpiral.step_at(@explore_step).direction,
       )
 

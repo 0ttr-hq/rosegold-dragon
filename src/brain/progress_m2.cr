@@ -79,6 +79,7 @@ module RosegoldDragon
         property death_recovery_attempts : Int32
         property death_cause_drowning : Bool
         property death_waypoint_hazardous : Bool
+        property passed_s0 : Bool
         property explore_direction : String
 
         def initialize(
@@ -111,6 +112,7 @@ module RosegoldDragon
           @death_recovery_attempts : Int32 = 0,
           @death_cause_drowning : Bool = false,
           @death_waypoint_hazardous : Bool = false,
+          @passed_s0 : Bool = false,
           @explore_direction : String = "east",
         )
         end
@@ -161,8 +163,12 @@ module RosegoldDragon
         in_nether = dim == "the_nether"
         been_to_nether = in_nether || flags.entered_nether
 
-        has_table = flags.nearby_crafting_table || inv_count(inventory, "crafting_table") > 0
-        has_furnace = flags.nearby_furnace || inv_count(inventory, "furnace") > 0
+        has_table_present = flags.nearby_crafting_table || inv_count(inventory, "crafting_table") > 0
+        has_furnace_present = flags.nearby_furnace || inv_count(inventory, "furnace") > 0
+        can_make_table = Skills::InventoryMgr.total_planks(inventory) >= 4 || Skills::InventoryMgr.total_logs(inventory) >= 1
+        can_make_furnace = inv_count(inventory, "cobblestone") >= 8
+        has_table = has_table_present || (flags.passed_s0 && can_make_table)
+        has_furnace = has_furnace_present || (flags.passed_s0 && can_make_furnace)
         has_stone_or_better_pick = ["stone_pickaxe", "iron_pickaxe", "diamond_pickaxe", "netherite_pickaxe"].any? do |item|
           inv_count(inventory, item) > 0
         end
@@ -170,7 +176,8 @@ module RosegoldDragon
           inv_count(inventory, item) > 0
         end
         food_count = Skills::InventoryMgr.total_food_count(inventory)
-        s0_done = has_table && has_furnace && has_stone_or_better_pick && has_sword
+        has_base_tools = has_stone_or_better_pick && has_sword
+        s0_done = flags.passed_s0 ? has_base_tools : (has_table && has_furnace && has_base_tools)
 
         has_iron_pick = ["iron_pickaxe", "diamond_pickaxe", "netherite_pickaxe"].any? do |item|
           inv_count(inventory, item) > 0
@@ -256,17 +263,21 @@ module RosegoldDragon
           elsif !s1_done
             deficit = iron_needed_for_kit - iron_ingots
             rec = if raw_iron >= deficit
-                    if Skills::Smelt.has_fuel?(inventory)
-                      "smelt_item {\"input\": \"raw_iron\", \"count\": #{deficit}}"
-                    else
+                    if !Skills::Smelt.has_fuel?(inventory)
                       "gather_blocks {\"name\": \"log\", \"count\": 4}"
+                    elsif !has_furnace_present && cobble < 8
+                      "gather_blocks {\"name\": \"cobblestone\", \"count\": #{Math.min(64, 8 - cobble + 4)}}"
+                    elsif !has_furnace_present && !has_table_present && Skills::Craft.logs_needed_for("crafting_table", 1, inventory) > 0
+                      "gather_blocks {\"name\": \"log\", \"count\": 4}"
+                    else
+                      "smelt_item {\"input\": \"raw_iron\", \"count\": #{deficit}}"
                     end
                   else
                     "mine_ore {\"ore\": \"iron\", \"count\": #{deficit - raw_iron}}"
                   end
             {Stage::S1Iron, rec, "#{exp_step} then mine_ore {\"ore\": \"iron\", \"count\": #{deficit}}", false}
           elsif !s2_done
-            rec = s2_recommended(inventory, has_iron_pick, has_bucket, has_flint_and_steel, has_shield, iron_ingots, flint, cobble)
+            rec = s2_recommended(inventory, has_iron_pick, has_bucket, has_flint_and_steel, has_shield, iron_ingots, flint, cobble, needs_table_wood: !has_table_present)
             {Stage::S2Kit, rec, exp_step, false}
           else
             fb = if flags.nearby_obsidian
