@@ -7,7 +7,14 @@
 - Extended `src/nav/hazards.cr` with a Nether profile, `src/nav/world_view.cr` with passable `nether_portal`, `src/nav/astar.cr` and `src/nav/executor.cr` with profile cost hooks and cobblestone sneak-bridging, and `src/skills/safety.cr` with Nether reflexes.
 - Implemented M2 skills (`shield.cr`, `fluids.cr`, `mining.cr`, `portal.cr`, `nether.cr`, `blaze.cr`), extended `craft_smelt.cr` with `flint_and_steel` and `shield` recipes plus raw iron smelting wait-loop fix, and wired `--milestone M2` (default 400 turns, `--max-minutes` default 90) into `src/main.cr`.
 - Added Crystal grader (`src/eval/grade.cr`, target `rosegold-dragon-grade`) and parallel-capable 5-seed benchmark script (`scripts/run-m2-benchmark.sh`).
-- Offline specs, build, and formatting pass. Live Minecraft 26.1 and live LLM M2 benchmarking have not been run yet.
+- Offline specs, build, and formatting pass (92 examples, 0 failures).
+- First live M2 benchmark, 2026-12-26, Qwen3.5-9B Q4_K_M on the RTX 2080 Ti, 5 fixed seeds in parallel, 38 minute limit per seed (the default is 90): **0/5 passed**. Results are in `runs/m2-qwen3.5-9b/`.
+  - Highest stage: S1 on savanna-plains-03, S0 on the other four. No seed mined iron, so the portal, Nether, and blaze skills have not run in a live game.
+  - Every seed stalled in S0 on the food requirement (8 food). The ladder recommended `explore` whenever no food animal was in range, and `explore` with direction `random` walks a fixed 4-leg square, so the bot circled the same 32 block area.
+  - The M2 ladder has no shelter step, so the bot stayed in the open at night. The grader counted 3 to 18 deaths on four seeds, and each death cost the tools already made.
+  - mixed-biome-05 stalled on `gather_blocks` cobblestone with 0 broken in 14 attempts, repeated 16 times.
+  - Snapshots stayed between 693 and 831 estimated tokens against the 2000 budget, with 0 planner errors and about 5.4 s per LLM call.
+  - The run used 5 servers at once and a shortened time limit, so it understates what a full 90 minute run could reach, but the S0 stall is not a time problem.
 
 ## 2026-12-24: Relaunch on vanservium
 
