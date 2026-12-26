@@ -35,6 +35,24 @@ describe "M2 Mining, Fluids, Nether, Blaze, and Crafting helpers" do
     RosegoldDragon::Skills::Fluids.source_block?("minecraft:water", {"level" => "0"}, "water").should be_true
   end
 
+  it "includes distance-1 and diagonal shore stand offsets ordered nearest first" do
+    offsets = RosegoldDragon::Skills::Fluids::SHORE_STAND_OFFSETS
+    offsets.should_not contain({0, 0, 0})
+
+    [
+      {1, 0, 0}, {-1, 0, 0}, {0, 0, 1}, {0, 0, -1},
+      {1, 1, 0}, {-1, 1, 0}, {0, 1, 1}, {0, 1, -1},
+      {1, 0, 1}, {-1, 0, 1}, {1, 0, -1}, {-1, 0, -1},
+    ].each do |offset|
+      offsets.should contain(offset)
+    end
+
+    idx_d1 = offsets.index!({1, 0, 0})
+    idx_d2 = offsets.index!({2, 0, 0})
+    idx_d3 = offsets.index!({3, 0, 0})
+    (idx_d1 < idx_d2 && idx_d2 < idx_d3).should be_true
+  end
+
   it "scans fortress, nearby spawner, and bastion on InMemoryWorldView" do
     world = RosegoldDragon::Nav::InMemoryWorldView.new(ground_y: 60, min_y: 0, max_y: 127, ground_block: "netherrack")
     world.set(10, 62, 5, "nether_bricks")

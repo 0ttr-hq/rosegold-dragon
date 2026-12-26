@@ -73,6 +73,16 @@ describe RosegoldDragon::Skills::Gather do
     wb.ok.should be_false
     wb.error.not_nil!.should contain("collect_fluid")
 
+    ["water", "lava", "flowing_water", "flowing_lava"].each do |fluid|
+      res = RosegoldDragon::Skills::Gather.resolve_target(fluid)
+      res.ok.should be_false
+      res.error.should eq("#{fluid} is a fluid: call collect_fluid")
+    end
+
+    mc_lava = RosegoldDragon::Skills::Gather.resolve_target("minecraft:lava")
+    mc_lava.ok.should be_false
+    mc_lava.error.should eq("lava is a fluid: call collect_fluid")
+
     flint = RosegoldDragon::Skills::Gather.resolve_target("flint")
     flint.ok.should be_false
     flint.error.not_nil!.should contain("gravel")

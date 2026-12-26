@@ -69,6 +69,7 @@ module RosegoldDragon
       }
 
       FLUID_BUCKET_NAMES = Set{"water_bucket", "lava_bucket"}
+      FLUID_BLOCK_NAMES  = Set{"water", "lava", "flowing_water", "flowing_lava"}
 
       struct TargetResolution
         getter ok : Bool
@@ -117,6 +118,8 @@ module RosegoldDragon
             TargetResolution.new(false, error: "#{clean} is a mob drop: call hunt_mobs")
           elsif FLUID_BUCKET_NAMES.includes?(clean)
             TargetResolution.new(false, error: "#{clean} is collected from fluid: call collect_fluid")
+          elsif FLUID_BLOCK_NAMES.includes?(clean)
+            TargetResolution.new(false, error: "#{clean} is a fluid: call collect_fluid")
           else
             TargetResolution.new(true, [clean], clean)
           end

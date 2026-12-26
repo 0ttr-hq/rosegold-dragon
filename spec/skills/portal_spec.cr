@@ -66,6 +66,27 @@ describe RosegoldDragon::Skills::Portal do
     end
   end
 
+  describe ".cast_bucket_plan" do
+    it "dumps water first when the single bucket holds water" do
+      RosegoldDragon::Skills::Portal.cast_bucket_plan(0, 1, 0).should eq(:dump_water_first)
+    end
+
+    it "collects lava when an empty bucket is available" do
+      RosegoldDragon::Skills::Portal.cast_bucket_plan(1, 0, 0).should eq(:collect_lava)
+      RosegoldDragon::Skills::Portal.cast_bucket_plan(1, 1, 0).should eq(:collect_lava)
+    end
+
+    it "is ready whenever a lava bucket is already held" do
+      RosegoldDragon::Skills::Portal.cast_bucket_plan(0, 0, 1).should eq(:ready)
+      RosegoldDragon::Skills::Portal.cast_bucket_plan(0, 1, 1).should eq(:ready)
+      RosegoldDragon::Skills::Portal.cast_bucket_plan(1, 0, 1).should eq(:ready)
+    end
+
+    it "reports no_bucket when no buckets are held" do
+      RosegoldDragon::Skills::Portal.cast_bucket_plan(0, 0, 0).should eq(:no_bucket)
+    end
+  end
+
   describe ".find_cast_site" do
     it "finds a flat 4x1 strip near a lava pool" do
       world = RosegoldDragon::Nav::InMemoryWorldView.new(ground_y: 63)

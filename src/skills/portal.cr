@@ -163,6 +163,17 @@ module RosegoldDragon
         nil
       end
 
+      def self.cast_bucket_plan(
+        empty_buckets : Int32,
+        water_buckets : Int32,
+        lava_buckets : Int32,
+      ) : Symbol
+        return :ready if lava_buckets > 0
+        return :collect_lava if empty_buckets > 0
+        return :dump_water_first if water_buckets > 0
+        :no_bucket
+      end
+
       def self.find_cast_site(
         world : Nav::WorldView,
         lava_pos : Nav::BlockPos,
@@ -223,12 +234,25 @@ module RosegoldDragon
             })
           end
 
-          if chosen == :cast && bot.inventory.count("water_bucket") <= 0
-            water_exec = Fluids.collect(bot, "water", trace: trace, memory: memory, max_radius: 48, max_time_s: 45)
-            unless water_exec.ok
-              return ToolExecution.new(false, "Cannot cast portal: #{water_exec.summary}", {
-                "method" => JSON::Any.new("cast"),
-              })
+          empty_buckets = bot.inventory.count("bucket")
+          water_buckets = bot.inventory.count("water_bucket")
+          lava_buckets = bot.inventory.count("lava_bucket")
+          total_buckets = empty_buckets + water_buckets + lava_buckets
+
+          if chosen == :cast && water_buckets <= 0
+            if total_buckets <= 1
+              if Fluids.find_source_blocks(bot, "water", radius: 48, limit: 8).empty?
+                return ToolExecution.new(false, "Cannot cast portal: no water source block found within 48 blocks", {
+                  "method" => JSON::Any.new("cast"),
+                })
+              end
+            else
+              water_exec = Fluids.collect(bot, "water", trace: trace, memory: memory, max_radius: 48, max_time_s: 45)
+              unless water_exec.ok
+                return ToolExecution.new(false, "Cannot cast portal: #{water_exec.summary}", {
+                  "method" => JSON::Any.new("cast"),
+                })
+              end
             end
           end
 
@@ -464,9 +488,25 @@ module RosegoldDragon
             clear_block_at(bot, step.pos)
           end
 
-          if bot.inventory.count("lava_bucket") <= 0
+          plan_action = cast_bucket_plan(
+            bot.inventory.count("bucket"),
+            bot.inventory.count("water_bucket"),
+            bot.inventory.count("lava_bucket"),
+          )
+          case plan_action
+          when :no_bucket
+            return {false, "no_bucket"}
+          when :dump_water_first
+            unless dump_water_safely(bot, step.pos, trace)
+              return {false, "water_dump_failed"}
+            end
             lava_exec = Fluids.collect(bot, "lava", trace: trace, memory: memory, max_radius: 48, max_time_s: 45)
             return {false, "lava_collect_failed"} unless lava_exec.ok
+          when :collect_lava
+            lava_exec = Fluids.collect(bot, "lava", trace: trace, memory: memory, max_radius: 48, max_time_s: 45)
+            return {false, "lava_collect_failed"} unless lava_exec.ok
+          when :ready
+            # Already holding a lava bucket.
           end
 
           backing = step.backing_pos || step.pos.plus(0, 0, 1)
@@ -506,6 +546,59 @@ module RosegoldDragon
           else
             {false, "unexpected_block_#{after || "nil"}"}
           end
+        end
+
+        private def self.dump_water_safely(
+          bot,
+          avoid_cell : Nav::BlockPos,
+          trace : Telemetry::Trace?,
+        ) : Bool
+          feet_vec = bot.location.block
+          feet = Nav::BlockPos.new(feet_vec.x, feet_vec.y, feet_vec.z)
+          head = feet.plus(0, 1, 0)
+          avoid_above = avoid_cell.plus(0, 1, 0)
+
+          offsets = [
+            {2, 0, 0}, {-2, 0, 0}, {0, 0, 2}, {0, 0, -2},
+            {2, 0, 1}, {-2, 0, 1}, {2, 0, -1}, {-2, 0, -1},
+            {1, 0, 2}, {-1, 0, 2}, {1, 0, -2}, {-1, 0, -2},
+            {1, 0, 1}, {-1, 0, 1}, {1, 0, -1}, {-1, 0, -1},
+            {1, 0, 0}, {-1, 0, 0}, {0, 0, 1}, {0, 0, -1},
+            {2, -1, 0}, {-2, -1, 0}, {0, -1, 2}, {0, -1, -2},
+            {1, -1, 0}, {-1, -1, 0}, {0, -1, 1}, {0, -1, -1},
+            {1, 1, 0}, {-1, 1, 0}, {0, 1, 1}, {0, 1, -1},
+          ]
+
+          candidates = [] of Nav::BlockPos
+          offsets.each do |dx, dy, dz|
+            cand = feet.plus(dx, dy, dz)
+            next if cand == avoid_cell || cand == avoid_above || cand == feet || cand == head
+            cand_vec = Rosegold::Vec3i.new(cand.x, cand.y, cand.z)
+            next unless (cand_vec.centered_3d - bot.eyes).length <= 4.5
+            floor = bot.block_at(cand_vec.down).try(&.name)
+            blk = bot.block_at(cand_vec).try(&.name)
+            next unless floor && blk
+            next if Nav::Hazards.hazard?(floor) || Nav::Hazards.hazard?(blk)
+            next if Nav::WorldView.non_solid_block?(floor)
+            next unless Nav::WorldView.non_solid_block?(blk)
+            candidates << cand
+          end
+
+          # Prefer spots clear of the portal cell and dry air blocks first.
+          ordered = candidates.sort_by do |cand|
+            near_portal = cand.manhattan(avoid_cell) < 2 ? 1 : 0
+            blk_name = bot.block_at(Rosegold::Vec3i.new(cand.x, cand.y, cand.z)).try(&.name)
+            is_water = blk_name && Nav::WorldView.water_block?(blk_name) ? 1 : 0
+            {near_portal, is_water}
+          end
+
+          ordered.each do |cand|
+            against = Rosegold::Vec3i.new(cand.x, cand.y - 1, cand.z)
+            return true if Fluids.place(bot, "water", cand, against, BlockFace::Top, trace: trace)
+            return true if bot.inventory.count("bucket") > 0
+          end
+
+          false
         end
 
         private def self.face_toward(from : Rosegold::Vec3i, to : Rosegold::Vec3i) : BlockFace
