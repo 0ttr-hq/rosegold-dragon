@@ -20,14 +20,39 @@ module RosegoldDragon
         getter pos : Nav::BlockPos
         getter under_station : Bool
         getter under_feet_column : Bool
+        getter water_adjacent : Bool
 
         def initialize(
           @name : String,
           @pos : Nav::BlockPos,
           @under_station : Bool = false,
           @under_feet_column : Bool = false,
+          @water_adjacent : Bool = false,
         )
         end
+      end
+
+      def self.water_adjacent_candidate?(world : Nav::WorldView, pos : Nav::BlockPos) : Bool
+        return true if world.water?(pos)
+        if Nav::Hazards::SIX_FACE_OFFSETS.any? { |dx, dy, dz| world.water?(pos.plus(dx, dy, dz)) }
+          return true
+        end
+
+        accessible_stands = 0
+        wet_stands = 0
+        CARDINAL_XZ.each do |dx, dz|
+          (-1..1).each do |dy|
+            stand = pos.plus(dx, dy, dz)
+            head = stand.plus(0, 1, 0)
+            floor = stand.plus(0, -1, 0)
+            next unless world.passable?(stand) && world.passable?(head)
+            next unless world.solid?(floor) || world.water?(floor)
+            accessible_stands += 1
+            wet_stands += 1 if world.water?(stand) || world.water?(head)
+          end
+        end
+
+        accessible_stands > 0 && wet_stands == accessible_stands
       end
 
       def self.filter_and_sort_candidates(
@@ -40,12 +65,23 @@ module RosegoldDragon
         eligible = candidates.reject { |c| failed.includes?(c.pos) }
         return [] of CandidateBlock if eligible.empty?
 
-        clean_tier = eligible.reject { |c| c.under_station || c.under_feet_column }
-        pool = if !clean_tier.empty?
-                 clean_tier
+        dry_tier = eligible.reject(&.water_adjacent)
+        pool = if !dry_tier.empty?
+                 dry_clean = dry_tier.reject { |c| c.under_station || c.under_feet_column }
+                 if !dry_clean.empty?
+                   dry_clean
+                 else
+                   dry_no_station = dry_tier.reject(&.under_station)
+                   dry_no_station.empty? ? dry_tier : dry_no_station
+                 end
                else
-                 no_station = eligible.reject(&.under_station)
-                 no_station.empty? ? eligible : no_station
+                 clean_tier = eligible.reject { |c| c.under_station || c.under_feet_column }
+                 if !clean_tier.empty?
+                   clean_tier
+                 else
+                   no_station = eligible.reject(&.under_station)
+                   no_station.empty? ? eligible : no_station
+                 end
                end
 
         floor_y = bot_y.floor
@@ -133,15 +169,32 @@ module RosegoldDragon
           stop_reason : String? = nil
           deadline = Time.instant + 75.seconds
           world = Nav::RosegoldWorldView.new(bot)
+          start_vec = bot.location.block
+          last_dry_pos = Nav::BlockPos.new(start_vec.x, start_vec.y, start_vec.z)
+          was_dry = !bot_in_water?(bot, world)
+          flooded = false
 
           while bot.connected? && !bot.dead? && count_target(bot, inv_key, any_log) < target_total && attempts < max_attempts && Time.instant < deadline
             attempts += 1
             Safety.check_and_react(bot, trace)
             break unless bot.connected? && !bot.dead?
 
+            if bot_in_water?(bot, world)
+              if was_dry || bot.world.eye_in_water?(bot.eyes)
+                flooded = true
+                stop_reason = "flooded"
+                recover_from_flood(bot, world, last_dry_pos, trace)
+                break
+              end
+            else
+              fv = bot.location.block
+              last_dry_pos = Nav::BlockPos.new(fv.x, fv.y, fv.z)
+              was_dry = true
+            end
+
             loc = bot.location
             raw_snaps = find_candidates(bot, search_blocks, max_radius)
-            cands = build_candidate_list(bot, raw_snaps, loc)
+            cands = build_candidate_list(bot, world, raw_snaps, loc)
             filtered = filter_and_sort_candidates(cands, loc.x, loc.y, loc.z, failed_targets)
 
             nearest_dist = if first = filtered.first?
@@ -155,13 +208,18 @@ module RosegoldDragon
 
             if want_cobble && !staircase_dug && (filtered.empty? || nearest_dist > 6.0 || consecutive_failures >= 3)
               staircase_dug = true
-              found_stone = dig_staircase_for_stone(bot, trace, failed_targets, seal_behind: seal_staircase)
+              found_stone, stair_flooded = dig_staircase_for_stone(bot, trace, failed_targets, seal_behind: seal_staircase)
+              if stair_flooded
+                flooded = true
+                stop_reason = "flooded"
+                break
+              end
               if found_stone
                 consecutive_failures = 0
               end
               loc = bot.location
               raw_snaps = find_candidates(bot, search_blocks, max_radius)
-              cands = build_candidate_list(bot, raw_snaps, loc)
+              cands = build_candidate_list(bot, world, raw_snaps, loc)
               filtered = filter_and_sort_candidates(cands, loc.x, loc.y, loc.z, failed_targets)
             end
 
@@ -174,10 +232,10 @@ module RosegoldDragon
             target_pos = target_cand.pos
             target = Rosegold::Vec3i.new(target_pos.x, target_pos.y, target_pos.z)
 
-            approached = approach_target(bot, target, trace)
+            approached = approach_target(bot, world, target, trace)
             unless approached
               clear_obstructing_leaves(bot)
-              approached = approach_target(bot, target, trace)
+              approached = approach_target(bot, world, target, trace)
             end
             unless approached && (target.centered_3d - bot.eyes).length <= 4.5
               failed_targets.add(target_pos)
@@ -214,6 +272,12 @@ module RosegoldDragon
 
             before_dig_inv = count_target(bot, inv_key, any_log)
             broken, reason = mine_block_confirmed(bot, target, target_cand.name)
+            if bot_in_water?(bot, world) && (was_dry || bot.world.eye_in_water?(bot.eyes))
+              flooded = true
+              stop_reason = "flooded"
+              recover_from_flood(bot, world, last_dry_pos, trace)
+              break
+            end
             if broken
               broken_count += 1
               collect_drops(bot, target, inv_key, any_log, target_total)
@@ -241,7 +305,7 @@ module RosegoldDragon
           inv_after = count_target(bot, inv_key, any_log)
           collected = safe_collected_count(inv_before, inv_after)
           stop_reason = "bot_died" if bot.dead?
-          ok = !bot.dead? && collected >= count
+          ok = !flooded && !bot.dead? && collected >= count
 
           details = {
             "block_name"       => JSON::Any.new(clean),
@@ -251,6 +315,7 @@ module RosegoldDragon
             "inventory_before" => JSON::Any.new(inv_before.to_i64),
             "inventory_after"  => JSON::Any.new(inv_after.to_i64),
             "attempts"         => JSON::Any.new(attempts.to_i64),
+            "flooded"          => JSON::Any.new(flooded),
             "stop_reason"      => JSON::Any.new(stop_reason || ""),
           }
           summary = if ok
@@ -261,8 +326,58 @@ module RosegoldDragon
           ToolExecution.new(ok, summary, details)
         end
 
+        private def self.bot_in_water?(bot, world : Nav::WorldView) : Bool
+          return false unless bot.connected?
+          fv = bot.location.block
+          feet = Nav::BlockPos.new(fv.x, fv.y, fv.z)
+          world.water?(feet) || world.water?(feet.plus(0, 1, 0)) || bot.world.eye_in_water?(bot.eyes)
+        end
+
+        private def self.recover_from_flood(
+          bot,
+          world : Nav::WorldView,
+          last_dry_pos : Nav::BlockPos,
+          trace : Telemetry::Trace?,
+        ) : Nil
+          Safety.check_and_react(bot, trace)
+          return unless bot.connected? && !bot.dead?
+
+          fv = bot.location.block
+          cur_pos = Nav::BlockPos.new(fv.x, fv.y, fv.z)
+          if cur_pos != last_dry_pos
+            begin
+              bot.start_jump
+              bot.move_to(Rosegold::Vec3d.new(last_dry_pos.x + 0.5, last_dry_pos.y.to_f64, last_dry_pos.z + 0.5), stuck_timeout_ticks: 25)
+            rescue Rosegold::Physics::MovementStuck
+              opts = Nav::PathOptions.new(allow_dig: false, allow_bridge: false, allow_pillar: true, max_nodes: 800, goal_tolerance: 1)
+              Nav::Executor.navigate_to(bot, last_dry_pos, trace, opts)
+            ensure
+              bot.stop_jump if bot.connected?
+            end
+          end
+
+          return unless bot.connected? && !bot.dead?
+          [cur_pos, last_dry_pos].each do |origin|
+            Nav::Hazards::SIX_FACE_OFFSETS.each do |dx, dy, dz|
+              nb = origin.plus(dx, dy, dz)
+              next if nb == last_dry_pos || nb == last_dry_pos.plus(0, 1, 0)
+              next unless world.water?(nb)
+              next unless InventoryMgr.pick_disposable_scaffold(bot) || InventoryMgr.pick_cobblestone_or_scaffold(bot, cobble_only: true)
+              if support = Nav::Executor.find_placement_support(bot, nb)
+                against, face = support
+                bot.stop_digging
+                bot.wait_tick if bot.connected?
+                bot.place_block_against(against, face)
+                bot.wait_ticks(2) if bot.connected?
+                return
+              end
+            end
+          end
+        end
+
         private def self.build_candidate_list(
           bot,
+          world : Nav::WorldView,
           snaps : Array(Rosegold::Bot::BlockSnapshot),
           loc : Rosegold::Vec3d,
         ) : Array(CandidateBlock)
@@ -271,11 +386,13 @@ module RosegoldDragon
             above_name = bot.block_at(snap.position.up).try(&.name.lchop("minecraft:"))
             under_station = !above_name.nil? && STATION_BLOCKS.includes?(above_name)
             under_feet = snap.position.x == feet.x && snap.position.z == feet.z && snap.position.y < feet.y
+            pos = Nav::BlockPos.new(snap.position.x, snap.position.y, snap.position.z)
             CandidateBlock.new(
               name: snap.name,
-              pos: Nav::BlockPos.new(snap.position.x, snap.position.y, snap.position.z),
+              pos: pos,
               under_station: under_station,
               under_feet_column: under_feet,
+              water_adjacent: water_adjacent_candidate?(world, pos),
             )
           end
         end
@@ -313,7 +430,7 @@ module RosegoldDragon
           results
         end
 
-        private def self.approach_target(bot, target : Rosegold::Vec3i, trace : Telemetry::Trace?) : Bool
+        private def self.approach_target(bot, world : Nav::WorldView, target : Rosegold::Vec3i, trace : Telemetry::Trace?) : Bool
           center = target.centered_3d
           return true if (center - bot.eyes).length <= 4.0
 
@@ -327,6 +444,8 @@ module RosegoldDragon
               max_nodes: 2500,
               max_radius: 48,
               goal_tolerance: 2,
+              hazard_profile: Nav::Hazards.profile(bot.world.name),
+              max_water_depth: 1,
             )
             Nav::Executor.navigate_to(bot, goal, trace, opts)
             return true if (center - bot.eyes).length <= 4.3
@@ -348,6 +467,12 @@ module RosegoldDragon
                          target.centered_floor.with_y(loc.y)
                        end
 
+            dest_vec = goal_vec.block
+            dest_blk = Nav::BlockPos.new(dest_vec.x, dest_vec.y, dest_vec.z)
+            if Nav::Hazards.water_depth(world, dest_blk, 2) > 1 || world.water?(dest_blk.plus(0, 1, 0))
+              return false
+            end
+
             begin
               bot.move_to(goal_vec, stuck_timeout_ticks: 25)
             rescue Rosegold::Physics::MovementStuck
@@ -361,31 +486,45 @@ module RosegoldDragon
           (center - bot.eyes).length <= 4.5
         end
 
-        # Digs a safe 1x2 staircase downward (checking hazards before every dig) until exposing stone.
+        # Digs a safe 1x2 staircase downward (checking hazards and water before every dig) until exposing stone.
         private def self.dig_staircase_for_stone(
           bot,
           trace : Telemetry::Trace?,
           failed_targets : Set(Nav::BlockPos),
           seal_behind : Bool = false,
-        ) : Bool
+        ) : {Bool, Bool}
           world = Nav::RosegoldWorldView.new(bot)
           sealed = false
           steps_done = 0
+          init_vec = bot.location.block
+          last_dry_pos = Nav::BlockPos.new(init_vec.x, init_vec.y, init_vec.z)
 
           CARDINAL_XZ.each do |dx, dz|
             16.times do
               break unless bot.connected? && !bot.dead?
+              if bot_in_water?(bot, world)
+                recover_from_flood(bot, world, last_dry_pos, trace)
+                return {false, true}
+              end
+              fv = bot.location.block
+              last_dry_pos = Nav::BlockPos.new(fv.x, fv.y, fv.z)
+
               Safety.check_and_react(bot, trace)
+              if bot_in_water?(bot, world)
+                recover_from_flood(bot, world, last_dry_pos, trace)
+                return {false, true}
+              end
 
               feet_vec = bot.location.block
               feet = Nav::BlockPos.new(feet_vec.x, feet_vec.y, feet_vec.z)
               next_col = feet.plus(dx, -1, dz)
 
-              # Ensure landing floor below next_col is solid and not hazardous/void
+              # Ensure landing floor below next_col is solid and not hazardous/void/water
               landing_floor = next_col.plus(0, -1, 0)
               break if Nav::Hazards.void?(world, landing_floor.y)
               floor_blk = world.block_name(landing_floor)
-              break unless floor_blk && world.solid?(landing_floor) && !Nav::Hazards.hazard?(floor_blk)
+              break unless floor_blk && world.solid?(landing_floor) && !Nav::Hazards.hazard?(floor_blk) && !world.water?(landing_floor)
+              break if world.water?(feet.plus(dx, 2, dz))
 
               cells = [
                 feet.plus(dx, 1, dz),
@@ -396,7 +535,7 @@ module RosegoldDragon
               safe = cells.all? do |c|
                 blk_name = world.block_name(c)
                 next false unless blk_name
-                next false if Nav::Hazards.hazard?(blk_name)
+                next false if Nav::Hazards.hazard?(blk_name) || world.water?(c)
                 world.passable?(c) || Nav::Hazards.safe_to_dig?(world, c)
               end
               break unless safe
@@ -412,13 +551,22 @@ module RosegoldDragon
                 end
                 InventoryMgr.equip_best_tool(bot, blk.name)
                 mine_block_confirmed(bot, vec, blk.name)
+                if bot_in_water?(bot, world)
+                  recover_from_flood(bot, world, last_dry_pos, trace)
+                  return {false, true}
+                end
               end
 
-              return true if hit_stone
+              return {true, false} if hit_stone
 
               # Step down into the dug staircase
               begin
                 bot.move_to(Rosegold::Vec3d.new(next_col.x + 0.5, next_col.y.to_f64, next_col.z + 0.5), stuck_timeout_ticks: 25)
+                if bot_in_water?(bot, world)
+                  recover_from_flood(bot, world, last_dry_pos, trace)
+                  return {false, true}
+                end
+                last_dry_pos = next_col
                 steps_done += 1
                 if seal_behind && !sealed && steps_done == 2
                   Build.seal_staircase_behind(bot, next_col, dx, dz)
@@ -430,7 +578,7 @@ module RosegoldDragon
             end
           end
 
-          false
+          {false, false}
         end
 
         private def self.mine_block_confirmed(

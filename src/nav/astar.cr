@@ -40,6 +40,7 @@ module RosegoldDragon
       property goal_tolerance : Int32
       property hazard_profile : Hazards::Profile?
       property reserve_cobblestone : Int32
+      property max_water_depth : Int32?
 
       def initialize(
         @allow_dig : Bool = true,
@@ -50,6 +51,7 @@ module RosegoldDragon
         @goal_tolerance : Int32 = 1,
         @hazard_profile : Hazards::Profile? = nil,
         @reserve_cobblestone : Int32 = 0,
+        @max_water_depth : Int32? = nil,
       )
       end
     end
@@ -128,7 +130,7 @@ module RosegoldDragon
         goal : BlockPos,
         options : PathOptions = PathOptions.new,
       ) : Array(Step)?
-        return [] of Step if reached_goal?(start, goal, options.goal_tolerance)
+        return [] of Step if reached_goal?(start, goal, options.goal_tolerance) && !world.water?(start.plus(0, 1, 0))
 
         open = BinaryMinHeap.new
         g_score = Hash(BlockPos, Float64).new
@@ -147,7 +149,7 @@ module RosegoldDragon
           next if closed.includes?(cur)
           closed.add(cur)
 
-          if reached_goal?(cur, goal, options.goal_tolerance)
+          if reached_goal?(cur, goal, options.goal_tolerance) && !world.water?(cur.plus(0, 1, 0))
             return reconstruct_path(came_from, start, cur)
           end
 
@@ -242,6 +244,22 @@ module RosegoldDragon
         base_cost * mult + adj
       end
 
+      private def self.water_depth_allowed?(
+        world : WorldView,
+        cur : BlockPos,
+        nxt : BlockPos,
+        options : PathOptions,
+      ) : Bool
+        max_d = options.max_water_depth
+        return true if max_d.nil?
+
+        nxt_depth = Hazards.water_depth(world, nxt, max_d + 1)
+        return true if nxt_depth <= max_d
+
+        cur_depth = Hazards.water_depth(world, cur, max_d + 1)
+        cur_depth > max_d && (nxt.y > cur.y || nxt_depth < cur_depth)
+      end
+
       private def self.each_neighbor(
         world : WorldView,
         cur : BlockPos,
@@ -263,11 +281,15 @@ module RosegoldDragon
             floor = nxt.plus(0, -1, 0)
 
             if safe_stand_on?(world, floor)
-              move_kind = in_water && world.water?(nxt) ? MoveKind::Swim : MoveKind::Walk
-              base_cost = move_kind == MoveKind::Swim ? 2.0 : 1.0
-              yield Step.new(nxt, move_kind, cost: move_cost(world, nxt, base_cost, options))
+              if water_depth_allowed?(world, cur, nxt, options)
+                move_kind = in_water && world.water?(nxt) ? MoveKind::Swim : MoveKind::Walk
+                base_cost = move_kind == MoveKind::Swim ? 2.0 : 1.0
+                yield Step.new(nxt, move_kind, cost: move_cost(world, nxt, base_cost, options))
+              end
             elsif world.water?(nxt)
-              yield Step.new(nxt, MoveKind::Swim, cost: move_cost(world, nxt, 2.0, options))
+              if water_depth_allowed?(world, cur, nxt, options)
+                yield Step.new(nxt, MoveKind::Swim, cost: move_cost(world, nxt, 2.0, options))
+              end
             else
               # Check Drop into column (nxt.x, < nxt.y, nxt.z)
               emit_drop(world, cur, dx, dz, origin, options, &block)
@@ -275,7 +297,7 @@ module RosegoldDragon
               # Check Bridge across air gap
               if options.allow_bridge && standing_solid && !Hazards.void?(world, floor.y)
                 floor_name = world.block_name(floor)
-                if floor_name && world.passable?(floor) && !Hazards.hazard?(floor_name) && (placed_under || has_solid_neighbor?(world, floor))
+                if floor_name && world.passable?(floor) && !Hazards.hazard?(floor_name) && (placed_under || has_solid_neighbor?(world, floor)) && water_depth_allowed?(world, cur, nxt, options)
                   yield Step.new(nxt, MoveKind::Bridge, place_pos: floor, cost: move_cost(world, nxt, 4.0, options))
                 end
               end
@@ -283,7 +305,7 @@ module RosegoldDragon
           elsif options.allow_dig && standing_solid
             # DigThrough horizontally if landing floor is safe and solid
             floor = nxt.plus(0, -1, 0)
-            if safe_stand_on?(world, floor)
+            if safe_stand_on?(world, floor) && water_depth_allowed?(world, cur, nxt, options)
               emit_dig_move(world, nxt, [nxt, nxt.plus(0, 1, 0)], options, &block)
             end
           end
@@ -293,10 +315,12 @@ module RosegoldDragon
           if cur_headroom && within_radius?(up_pos, origin, options.max_radius)
             up_floor = up_pos.plus(0, -1, 0) # (x+dx, y, z+dz)
             if clearance_ok?(world, up_pos) && safe_stand_on?(world, up_floor)
-              move_kind = in_water ? MoveKind::Swim : MoveKind::StepUp
-              cost = in_water ? 2.2 : 1.6
-              yield Step.new(up_pos, move_kind, cost: move_cost(world, up_pos, cost, options))
-            elsif options.allow_dig && standing_solid && safe_stand_on?(world, up_floor)
+              if water_depth_allowed?(world, cur, up_pos, options)
+                move_kind = in_water ? MoveKind::Swim : MoveKind::StepUp
+                cost = in_water ? 2.2 : 1.6
+                yield Step.new(up_pos, move_kind, cost: move_cost(world, up_pos, cost, options))
+              end
+            elsif options.allow_dig && standing_solid && safe_stand_on?(world, up_floor) && water_depth_allowed?(world, cur, up_pos, options)
               emit_dig_move(world, up_pos, [cur.plus(0, 2, 0), up_pos, up_pos.plus(0, 1, 0)], options, extra_cost: 0.8, &block)
             end
           end
@@ -306,7 +330,7 @@ module RosegoldDragon
             down_pos = cur.plus(dx, -1, dz)
             if within_radius?(down_pos, origin, options.max_radius) && !Hazards.void?(world, down_pos.y)
               down_floor = down_pos.plus(0, -1, 0)
-              if safe_stand_on?(world, down_floor)
+              if safe_stand_on?(world, down_floor) && water_depth_allowed?(world, cur, down_pos, options)
                 # Must clear (x+dx, y+1, z+dz), (x+dx, y, z+dz), and (x+dx, y-1, z+dz)
                 cells = [cur.plus(dx, 1, dz), cur.plus(dx, 0, dz), down_pos]
                 if cells.any? { |c| !world.passable?(c) }
@@ -323,6 +347,7 @@ module RosegoldDragon
           next unless within_radius?(nxt, origin, options.max_radius)
           next unless clearance_ok?(world, nxt)
           next unless safe_stand_on?(world, nxt.plus(0, -1, 0))
+          next unless water_depth_allowed?(world, cur, nxt, options)
 
           c1 = cur.plus(dx, 0, 0)
           c2 = cur.plus(0, 0, dz)
@@ -339,12 +364,12 @@ module RosegoldDragon
         # 3. Swim vertically up/down when in water
         if in_water
           swim_up = cur.plus(0, 1, 0)
-          if within_radius?(swim_up, origin, options.max_radius) && clearance_ok?(world, swim_up)
+          if within_radius?(swim_up, origin, options.max_radius) && clearance_ok?(world, swim_up) && water_depth_allowed?(world, cur, swim_up, options)
             yield Step.new(swim_up, MoveKind::Swim, cost: move_cost(world, swim_up, 2.0, options))
           end
 
           swim_down = cur.plus(0, -1, 0)
-          if within_radius?(swim_down, origin, options.max_radius) && world.water?(swim_down) && clearance_ok?(world, swim_down)
+          if within_radius?(swim_down, origin, options.max_radius) && world.water?(swim_down) && clearance_ok?(world, swim_down) && water_depth_allowed?(world, cur, swim_down, options)
             yield Step.new(swim_down, MoveKind::Swim, cost: move_cost(world, swim_down, 2.0, options))
           end
         end
@@ -382,7 +407,8 @@ module RosegoldDragon
             landing = BlockPos.new(nx, below_y, nz)
             if within_radius?(landing, origin, options.max_radius) &&
                Hazards.safe_fall?(depth, landing_is_water: true) &&
-               clearance_ok?(world, landing)
+               clearance_ok?(world, landing) &&
+               water_depth_allowed?(world, cur, landing, options)
               yield Step.new(landing, MoveKind::Drop, cost: move_cost(world, landing, 1.2 + depth * 0.4, options))
             end
             break
@@ -394,7 +420,8 @@ module RosegoldDragon
             landing = BlockPos.new(nx, land_y, nz)
             if within_radius?(landing, origin, options.max_radius) &&
                Hazards.safe_fall?(fall_blocks, landing_is_water: false) &&
-               clearance_ok?(world, landing)
+               clearance_ok?(world, landing) &&
+               water_depth_allowed?(world, cur, landing, options)
               yield Step.new(landing, MoveKind::Drop, cost: move_cost(world, landing, 1.1 + fall_blocks * 0.5, options))
             end
             break

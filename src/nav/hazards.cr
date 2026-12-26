@@ -14,6 +14,8 @@ module RosegoldDragon
         getter portal_passable : Bool
         getter adjacent_lethal_penalty : Float64
         getter adjacent_hazard_penalty : Float64
+        getter deep_water_cost_multiplier : Float64
+        getter deep_water_threshold : Int32
 
         def initialize(
           @dimension : String,
@@ -26,6 +28,8 @@ module RosegoldDragon
           @portal_passable : Bool,
           @adjacent_lethal_penalty : Float64,
           @adjacent_hazard_penalty : Float64,
+          @deep_water_cost_multiplier : Float64 = 1.0,
+          @deep_water_threshold : Int32 = 2,
         )
         end
       end
@@ -146,6 +150,10 @@ module RosegoldDragon
         {1, 0, 0}, {-1, 0, 0}, {0, 0, 1}, {0, 0, -1}, {0, 1, 0},
       ]
 
+      SIX_FACE_OFFSETS = [
+        {1, 0, 0}, {-1, 0, 0}, {0, 0, 1}, {0, 0, -1}, {0, 1, 0}, {0, -1, 0},
+      ]
+
       CARDINAL_XZ = [{1, 0}, {-1, 0}, {0, 1}, {0, -1}]
 
       OVERWORLD_PROFILE = Profile.new(
@@ -159,6 +167,8 @@ module RosegoldDragon
         portal_passable: true,
         adjacent_lethal_penalty: 12.0,
         adjacent_hazard_penalty: 6.0,
+        deep_water_cost_multiplier: 6.0,
+        deep_water_threshold: 2,
       )
 
       NETHER_PROFILE = Profile.new(
@@ -172,6 +182,8 @@ module RosegoldDragon
         portal_passable: true,
         adjacent_lethal_penalty: 18.0,
         adjacent_hazard_penalty: 8.0,
+        deep_water_cost_multiplier: 1.0,
+        deep_water_threshold: 2,
       )
 
       def self.profile(dimension : String = "overworld") : Profile
@@ -223,6 +235,21 @@ module RosegoldDragon
         end
       end
 
+      def self.water_depth(world : WorldView, pos : BlockPos, max_check : Int32 = 8) : Int32
+        return 0 if !world.water?(pos) && !world.water?(pos.plus(0, 1, 0))
+
+        depth = 0
+        0.upto(max_check - 1) do |dy|
+          break unless world.water?(pos.plus(0, -dy, 0))
+          depth += 1
+        end
+        1.upto(max_check) do |dy|
+          break unless world.water?(pos.plus(0, dy, 0))
+          depth += 1
+        end
+        depth
+      end
+
       def self.step_cost_multiplier(world : WorldView, pos : BlockPos, profile : Profile) : Float64
         mult = 1.0
 
@@ -232,6 +259,14 @@ module RosegoldDragon
           if (floor_blk && profile.slow_blocks.includes?(floor_blk)) ||
              (feet_blk && profile.slow_blocks.includes?(feet_blk))
             mult *= profile.slow_cost_multiplier
+          end
+        end
+
+        if profile.deep_water_cost_multiplier > 1.0
+          depth = water_depth(world, pos, profile.deep_water_threshold + 1)
+          if depth >= profile.deep_water_threshold
+            mult *= profile.deep_water_cost_multiplier
+            mult *= 2.0 if world.water?(pos.plus(0, 1, 0))
           end
         end
 
@@ -299,9 +334,11 @@ module RosegoldDragon
         return false unless breakable?(blk)
         return false if void?(world, pos.y)
 
-        PEEK_OFFSETS.each do |dx, dy, dz|
+        SIX_FACE_OFFSETS.each do |dx, dy, dz|
           neighbor = world.block_name(pos.x + dx, pos.y + dy, pos.z + dz)
-          return false if neighbor && (neighbor == "lava" || neighbor == "flowing_lava")
+          next unless neighbor
+          clean = neighbor.lchop("minecraft:")
+          return false if clean == "lava" || clean == "flowing_lava" || WorldView.water_block?(clean)
         end
         true
       end

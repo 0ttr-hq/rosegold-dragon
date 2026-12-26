@@ -21,10 +21,15 @@ module RosegoldDragon
         start = BlockPos.new(feet_vec.x, feet_vec.y, feet_vec.z)
         return true if start.manhattan(goal) <= options.goal_tolerance
 
-        path = AStar.find_path(world, start, goal, options)
+        effective_opts = options
+        if effective_opts.hazard_profile.nil?
+          effective_opts.hazard_profile = Hazards.profile(bot.world.name)
+        end
+
+        path = AStar.find_path(world, start, goal, effective_opts)
         return false unless path
 
-        follow(bot, path, trace, goal, options, replan_depth: 0)
+        follow(bot, path, trace, goal, effective_opts, replan_depth: 0)
       end
 
       def self.follow(

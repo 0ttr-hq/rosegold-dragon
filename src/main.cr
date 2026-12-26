@@ -77,6 +77,7 @@ module RosegoldDragon
       @memory = Brain::Memory.new
       @deaths = 0
       @death_recovery_attempts = 0
+      @last_death_drowning = false
       @last_tool_noop = false
       @turns_in_stage = 0
       @recent_tool_failures = 0
@@ -128,7 +129,16 @@ module RosegoldDragon
         @death_at = Time.instant
         @death_recovery_attempts = 0
         loc = bot.location.block
-        @memory.set("death", bot.world.name, loc.x, loc.y, loc.z)
+        death_pos = Nav::BlockPos.new(loc.x, loc.y, loc.z)
+        world = Nav::RosegoldWorldView.new(bot)
+        hazardous = Brain::ProgressM2.death_waypoint_hazardous?(world, death_pos)
+        drowned = bot.world.eye_in_water?(bot.eyes) || world.water?(death_pos) || world.water?(death_pos.plus(0, 1, 0))
+        @last_death_drowning = drowned
+        if drowned || hazardous
+          @memory.delete("death")
+        else
+          @memory.set("death", bot.world.name, loc.x, loc.y, loc.z)
+        end
       end
       client.on(Rosegold::Clientbound::SetEntityData) do |packet|
         next unless packet.entity_id == client.player.entity_id
@@ -408,7 +418,16 @@ module RosegoldDragon
       return unless milestone == "M2"
 
       if @memory.has?("death")
-        if @death_recovery_attempts >= 2 || @death_at.nil? || (Time.instant - @death_at.not_nil!) >= 240.seconds
+        death_wp = @memory.get("death")
+        death_hazardous = if death_wp && death_wp.dimension == bot.world.name.lchop("minecraft:")
+                            Brain::ProgressM2.death_waypoint_hazardous?(
+                              Nav::RosegoldWorldView.new(bot),
+                              Nav::BlockPos.new(death_wp.x, death_wp.y, death_wp.z),
+                            )
+                          else
+                            false
+                          end
+        if @last_death_drowning || death_hazardous || @death_recovery_attempts >= 2 || @death_at.nil? || (Time.instant - @death_at.not_nil!) >= 240.seconds
           @memory.delete("death")
         end
       end
@@ -464,6 +483,7 @@ module RosegoldDragon
 
       death_age_seconds : Int32? = nil
       death_distance : Float64? = nil
+      death_waypoint_hazardous = false
       if (death_wp = @memory.get("death")) && death_wp.dimension == bot.world.name.lchop("minecraft:")
         if da = @death_at
           death_age_seconds = (Time.instant - da).total_seconds.to_i32
@@ -473,6 +493,10 @@ module RosegoldDragon
         dy = death_wp.y - loc.y
         dz = death_wp.z + 0.5 - loc.z
         death_distance = Math.sqrt(dx * dx + dy * dy + dz * dz)
+        death_waypoint_hazardous = Brain::ProgressM2.death_waypoint_hazardous?(
+          Nav::RosegoldWorldView.new(bot),
+          Nav::BlockPos.new(death_wp.x, death_wp.y, death_wp.z),
+        )
       end
 
       tod = Brain::SnapshotBuilder.compute_time_of_day(bot.world.name, bot.world.time_of_day, @tick_counter)
@@ -505,6 +529,8 @@ module RosegoldDragon
         death_age_seconds: death_age_seconds,
         death_distance: death_distance,
         death_recovery_attempts: @death_recovery_attempts,
+        death_cause_drowning: @last_death_drowning,
+        death_waypoint_hazardous: death_waypoint_hazardous,
         explore_direction: Brain::ExploreSpiral.step_at(@explore_step).direction,
       )
 
@@ -852,7 +878,7 @@ module RosegoldDragon
 
       world = Nav::RosegoldWorldView.new(bot)
       start_block = Nav::BlockPos.new(start_pos.block.x, start_pos.block.y, start_pos.block.z)
-      profile = bot.world.name.lchop("minecraft:") == "the_nether" ? Nav::Hazards.profile("the_nether") : nil
+      profile = Nav::Hazards.profile(bot.world.name)
       options = Nav::PathOptions.new(allow_dig: true, allow_bridge: true, allow_pillar: true, goal_tolerance: 1, hazard_profile: profile)
 
       if path = Nav::AStar.find_path(world, start_block, goal_block, options)
@@ -860,7 +886,7 @@ module RosegoldDragon
         ok = Nav::Executor.follow(bot, path, @trace, goal_block, options)
       end
 
-      unless ok
+      unless ok || world.water?(goal_block.plus(0, 1, 0))
         begin
           bot.move_to(target, stuck_timeout_ticks: 40)
           ok = true

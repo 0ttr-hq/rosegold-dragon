@@ -101,13 +101,8 @@ module RosegoldDragon
           if nb == "lava" || nb == "flowing_lava"
             return PeekResult.new(false, nb_pos, nb)
           end
-        end
-
-        if check_water_above
-          above_pos = target.plus(0, 1, 0)
-          above = world.block_name(above_pos).try(&.lchop("minecraft:"))
-          if above == "water" || above == "flowing_water"
-            return PeekResult.new(false, above_pos, above)
+          if check_water_above && Nav::WorldView.water_block?(nb)
+            return PeekResult.new(false, nb_pos, nb)
           end
         end
 
@@ -127,13 +122,14 @@ module RosegoldDragon
         floor = next_col.plus(0, -1, 0)
         return false if Nav::Hazards.void?(world, floor.y)
         floor_blk = world.block_name(floor)
-        return false unless floor_blk && world.solid?(floor) && !Nav::Hazards.hazard?(floor_blk)
+        return false unless floor_blk && world.solid?(floor) && !Nav::Hazards.hazard?(floor_blk) && !world.water?(floor)
+        return false if world.water?(feet.plus(dx, 2, dz))
 
         cells = [feet.plus(dx, 1, dz), feet.plus(dx, 0, dz), next_col]
         cells.all? do |cell|
           blk = world.block_name(cell)
           next false unless blk
-          next false if Nav::Hazards.hazard?(blk)
+          next false if Nav::Hazards.hazard?(blk) || world.water?(cell)
           world.passable?(cell) || peek_dig(world, cell).safe
         end
       end
@@ -171,14 +167,31 @@ module RosegoldDragon
           blocks_dug = 0
           torches_placed = 0
           lava_plugged = 0
+          water_plugged = 0
           dir_idx = 0
           tunnel_steps = 0
           staircase_steps = 0
           entrance_sealed = false
+          last_dry_pos = entry_pos
+          flooded = false
 
           while bot.connected? && !bot.dead? && bot.inventory.count(item_key) < target_total && Time.instant < deadline
+            if bot_in_water?(bot, world)
+              flooded = true
+              recover_from_flood(bot, world, last_dry_pos, trace)
+              break
+            end
+
+            feet_now_vec = bot.location.block
+            last_dry_pos = Nav::BlockPos.new(feet_now_vec.x, feet_now_vec.y, feet_now_vec.z)
+
             Safety.check_and_react(bot, trace)
             break unless bot.connected? && !bot.dead?
+            if bot_in_water?(bot, world)
+              flooded = true
+              recover_from_flood(bot, world, last_dry_pos, trace)
+              break
+            end
 
             record_nearby_lava(bot, memory)
 
@@ -189,9 +202,19 @@ module RosegoldDragon
               if mine_ore_block(bot, world, target_snap.position, target_snap.name, item_key, target_total, trace)
                 blocks_dug += 1
                 torches_placed += maybe_place_torch(bot, blocks_dug)
+                if bot_in_water?(bot, world)
+                  flooded = true
+                  recover_from_flood(bot, world, last_dry_pos, trace)
+                  break
+                end
                 next
               else
-                lava_plugged += 1 if try_plug_adjacent_hazard(bot, world, target_snap.position)
+                plugged_kind = try_plug_adjacent_hazard(bot, world, target_snap.position)
+                if plugged_kind == :lava
+                  lava_plugged += 1
+                elsif plugged_kind == :water
+                  water_plugged += 1
+                end
               end
             end
 
@@ -208,7 +231,11 @@ module RosegoldDragon
                   next if world.passable?(c)
                   peek = peek_dig(world, c)
                   unless peek.safe
-                    lava_plugged += 1 if plug_hazard(bot, peek)
+                    if peek_is_water?(peek)
+                      water_plugged += 1 if plug_hazard(bot, peek)
+                    else
+                      lava_plugged += 1 if plug_hazard(bot, peek)
+                    end
                     dir_idx += 1
                     dug_ok = false
                     break
@@ -216,16 +243,29 @@ module RosegoldDragon
                   if mine_single_confirmed(bot, c)
                     blocks_dug += 1
                     torches_placed += maybe_place_torch(bot, blocks_dug)
+                    if bot_in_water?(bot, world)
+                      flooded = true
+                      recover_from_flood(bot, world, last_dry_pos, trace)
+                      dug_ok = false
+                      break
+                    end
                   else
                     dug_ok = false
                     break
                   end
                 end
+                break if flooded
                 if dug_ok
                   step_dest = feet.plus(dx, -1, dz)
                   begin
                     bot.move_to(Rosegold::Vec3d.new(step_dest.x + 0.5, step_dest.y.to_f64, step_dest.z + 0.5), stuck_timeout_ticks: 25)
                     staircase_steps += 1
+                    if bot_in_water?(bot, world)
+                      flooded = true
+                      recover_from_flood(bot, world, last_dry_pos, trace)
+                      break
+                    end
+                    last_dry_pos = step_dest
                     if seal_entrance && !entrance_sealed && staircase_steps == 2
                       Build.seal_staircase_behind(bot, step_dest, dx, dz)
                       entrance_sealed = true
@@ -245,7 +285,17 @@ module RosegoldDragon
             head = next_col.plus(0, 1, 0)
             floor = next_col.plus(0, -1, 0)
 
-            unless world.solid?(floor) && !Nav::Hazards.hazard?(world.block_name(floor))
+            unless world.solid?(floor) && !Nav::Hazards.hazard?(world.block_name(floor)) && !world.water?(floor)
+              dir_idx += 1
+              next
+            end
+
+            if world.water?(next_col) || world.water?(head) || world.water?(head.plus(0, 1, 0))
+              [head.plus(0, 1, 0), head, next_col].each do |wpos|
+                if world.water?(wpos)
+                  water_plugged += 1 if plug_hazard(bot, PeekResult.new(false, wpos, world.block_name(wpos)))
+                end
+              end
               dir_idx += 1
               next
             end
@@ -253,7 +303,12 @@ module RosegoldDragon
             peek_feet = peek_dig(world, next_col)
             peek_head = peek_dig(world, head)
             if (!world.passable?(next_col) && !peek_feet.safe) || (!world.passable?(head) && !peek_head.safe)
-              lava_plugged += 1 if plug_hazard(bot, peek_feet.safe ? peek_head : peek_feet)
+              bad_peek = peek_feet.safe ? peek_head : peek_feet
+              if peek_is_water?(bad_peek)
+                water_plugged += 1 if plug_hazard(bot, bad_peek)
+              else
+                lava_plugged += 1 if plug_hazard(bot, bad_peek)
+              end
               dir_idx += 1
               next
             end
@@ -264,15 +319,28 @@ module RosegoldDragon
               if mine_single_confirmed(bot, c)
                 blocks_dug += 1
                 torches_placed += maybe_place_torch(bot, blocks_dug)
+                if bot_in_water?(bot, world)
+                  flooded = true
+                  recover_from_flood(bot, world, last_dry_pos, trace)
+                  dug_step = false
+                  break
+                end
               else
                 dug_step = false
                 break
               end
             end
+            break if flooded
             break unless dug_step
 
             begin
               bot.move_to(Rosegold::Vec3d.new(next_col.x + 0.5, next_col.y.to_f64, next_col.z + 0.5), stuck_timeout_ticks: 25)
+              if bot_in_water?(bot, world)
+                flooded = true
+                recover_from_flood(bot, world, last_dry_pos, trace)
+                break
+              end
+              last_dry_pos = next_col
             rescue Rosegold::Physics::MovementStuck
               dir_idx += 1
               next
@@ -286,21 +354,27 @@ module RosegoldDragon
                 break if bot.inventory.count(item_key) >= target_total || Time.instant >= deadline
                 if mine_ore_block(bot, world, snap.position, snap.name, item_key, target_total, trace)
                   blocks_dug += 1
+                  if bot_in_water?(bot, world)
+                    flooded = true
+                    recover_from_flood(bot, world, last_dry_pos, trace)
+                    break
+                  end
                 end
               end
+              break if flooded
             end
           end
 
-          # Return toward entry column unless asked to stay underground during overworld night.
+          # Return toward entry column unless asked to stay underground or flooded.
           returned = false
-          if bot.connected? && !bot.dead? && !stay_underground
+          if bot.connected? && !bot.dead? && !stay_underground && !flooded
             opts = Nav::PathOptions.new(allow_dig: true, allow_bridge: false, allow_pillar: true, max_nodes: 2500, goal_tolerance: 2)
             returned = Nav::Executor.navigate_to(bot, entry_pos, trace, opts)
           end
 
           inv_after = bot.inventory.count(item_key)
-          collected = inv_after - inv_before
-          ok = collected >= count
+          collected = Math.max(0, inv_after - inv_before)
+          ok = !flooded && !bot.dead? && collected >= count
 
           details = {
             "ore"               => JSON::Any.new(clean_ore),
@@ -311,9 +385,15 @@ module RosegoldDragon
             "blocks_dug"        => JSON::Any.new(blocks_dug.to_i64),
             "torches_placed"    => JSON::Any.new(torches_placed.to_i64),
             "lava_plugged"      => JSON::Any.new(lava_plugged.to_i64),
+            "water_plugged"     => JSON::Any.new(water_plugged.to_i64),
+            "flooded"           => JSON::Any.new(flooded),
             "returned_to_entry" => JSON::Any.new(returned),
           }
-          summary = "Mined #{collected}/#{count} #{item_key} (blocks_dug=#{blocks_dug}, lava_plugged=#{lava_plugged}, returned=#{returned})"
+          summary = if flooded
+                      "Mined #{collected}/#{count} #{item_key} (flooded, blocks_dug=#{blocks_dug}, lava_plugged=#{lava_plugged}, water_plugged=#{water_plugged}, returned=#{returned})"
+                    else
+                      "Mined #{collected}/#{count} #{item_key} (blocks_dug=#{blocks_dug}, lava_plugged=#{lava_plugged}, water_plugged=#{water_plugged}, returned=#{returned})"
+                    end
           ToolExecution.new(ok, summary, details)
         end
 
@@ -422,9 +502,63 @@ module RosegoldDragon
           (chk == "torch" || chk == "wall_torch") ? 1 : 0
         end
 
+        private def self.peek_is_water?(peek : PeekResult) : Bool
+          hb = peek.hazard_block
+          !hb.nil? && Nav::WorldView.water_block?(hb)
+        end
+
+        private def self.bot_in_water?(bot, world : Nav::WorldView) : Bool
+          return false unless bot.connected?
+          feet_vec = bot.location.block
+          feet = Nav::BlockPos.new(feet_vec.x, feet_vec.y, feet_vec.z)
+          world.water?(feet) || world.water?(feet.plus(0, 1, 0)) || bot.world.eye_in_water?(bot.eyes)
+        end
+
+        private def self.recover_from_flood(
+          bot,
+          world : Nav::WorldView,
+          last_dry_pos : Nav::BlockPos,
+          trace : Telemetry::Trace?,
+        ) : Nil
+          Safety.check_and_react(bot, trace)
+          return unless bot.connected? && !bot.dead?
+
+          feet_vec = bot.location.block
+          cur_pos = Nav::BlockPos.new(feet_vec.x, feet_vec.y, feet_vec.z)
+          if cur_pos != last_dry_pos
+            begin
+              bot.start_jump
+              bot.move_to(Rosegold::Vec3d.new(last_dry_pos.x + 0.5, last_dry_pos.y.to_f64, last_dry_pos.z + 0.5), stuck_timeout_ticks: 25)
+            rescue Rosegold::Physics::MovementStuck
+              opts = Nav::PathOptions.new(allow_dig: false, allow_bridge: false, allow_pillar: true, max_nodes: 800, goal_tolerance: 1)
+              Nav::Executor.navigate_to(bot, last_dry_pos, trace, opts)
+            ensure
+              bot.stop_jump if bot.connected?
+            end
+          end
+
+          return unless bot.connected? && !bot.dead?
+          [cur_pos, last_dry_pos].each do |origin|
+            FACE_OFFSETS.each do |dx, dy, dz|
+              nb = origin.plus(dx, dy, dz)
+              next if nb == last_dry_pos || nb == last_dry_pos.plus(0, 1, 0)
+              if world.water?(nb)
+                plug_hazard(bot, PeekResult.new(false, nb, world.block_name(nb)))
+                return
+              end
+            end
+          end
+        end
+
         private def self.plug_hazard(bot, peek : PeekResult) : Bool
           return false unless hpos = peek.hazard_pos
-          return false unless InventoryMgr.pick_cobblestone_or_scaffold(bot, cobble_only: true)
+          is_water = peek_is_water?(peek)
+          picked = if is_water
+                     InventoryMgr.pick_disposable_scaffold(bot) || InventoryMgr.pick_cobblestone_or_scaffold(bot, cobble_only: true)
+                   else
+                     InventoryMgr.pick_cobblestone_or_scaffold(bot, cobble_only: true)
+                   end
+          return false unless picked
           if support = Nav::Executor.find_placement_support(bot, hpos)
             against, face = support
             bot.stop_digging
@@ -436,11 +570,12 @@ module RosegoldDragon
           false
         end
 
-        private def self.try_plug_adjacent_hazard(bot, world : Nav::WorldView, target : Rosegold::Vec3i) : Bool
+        private def self.try_plug_adjacent_hazard(bot, world : Nav::WorldView, target : Rosegold::Vec3i) : Symbol?
           pos = Nav::BlockPos.new(target.x, target.y, target.z)
           peek = peek_dig(world, pos)
-          return false if peek.safe
-          plug_hazard(bot, peek)
+          return nil if peek.safe
+          return nil unless plug_hazard(bot, peek)
+          peek_is_water?(peek) ? :water : :lava
         end
 
         private def self.record_nearby_lava(bot, memory : Brain::Memory?) : Nil

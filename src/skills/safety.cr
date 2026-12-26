@@ -18,6 +18,32 @@ module RosegoldDragon
         TunnelWitherSkeleton
       end
 
+      enum SwimEscapeKind
+        AlreadyDry
+        SwimUpOpen
+        MoveToAirColumn
+        DigCeiling
+        DigAirPocket
+        FallbackJump
+      end
+
+      struct SwimEscapePlan
+        getter kind : SwimEscapeKind
+        getter target : Nav::BlockPos?
+        getter dig_targets : Array(Nav::BlockPos)
+        getter seal_pos : Nav::BlockPos?
+        getter air_y : Int32?
+
+        def initialize(
+          @kind : SwimEscapeKind,
+          @target : Nav::BlockPos? = nil,
+          @dig_targets : Array(Nav::BlockPos) = [] of Nav::BlockPos,
+          @seal_pos : Nav::BlockPos? = nil,
+          @air_y : Int32? = nil,
+        )
+        end
+      end
+
       HOSTILE_MOBS = Set{
         "zombie",
         "skeleton",
@@ -127,6 +153,226 @@ module RosegoldDragon
         open_sides >= 2
       end
 
+      def self.breathable_air?(world : Nav::WorldView, pos : Nav::BlockPos) : Bool
+        name = world.block_name(pos)
+        return false unless name
+        return false if Nav::WorldView.water_block?(name)
+        return false if Nav::Hazards.hazard?(name)
+        Nav::WorldView.non_solid_block?(name)
+      end
+
+      def self.find_air_above(
+        world : Nav::WorldView,
+        x : Int32,
+        start_y : Int32,
+        z : Int32,
+        max_climb : Int32 = 16,
+      ) : Int32?
+        0.upto(max_climb) do |dy|
+          y = start_y + dy
+          break if y > world.max_y
+          pos = Nav::BlockPos.new(x, y, z)
+          name = world.block_name(pos)
+          return nil unless name
+          return nil if Nav::Hazards.hazard?(name)
+          return y if breathable_air?(world, pos)
+          return nil if world.solid?(pos)
+        end
+        nil
+      end
+
+      private def self.adjacent_lava?(world : Nav::WorldView, pos : Nav::BlockPos) : Bool
+        Nav::Hazards::SIX_FACE_OFFSETS.any? do |dx, dy, dz|
+          nb = world.block_name(pos.x + dx, pos.y + dy, pos.z + dz).try(&.lchop("minecraft:"))
+          nb == "lava" || nb == "flowing_lava"
+        end
+      end
+
+      private def self.adjacent_water_outside?(
+        world : Nav::WorldView,
+        pos : Nav::BlockPos,
+        allowed : Set(Nav::BlockPos),
+      ) : Bool
+        Nav::Hazards::SIX_FACE_OFFSETS.any? do |dx, dy, dz|
+          nb_pos = pos.plus(dx, dy, dz)
+          next false if allowed.includes?(nb_pos)
+          world.water?(nb_pos)
+        end
+      end
+
+      private def self.side_pocket_for(
+        world : Nav::WorldView,
+        feet : Nav::BlockPos,
+        dx : Int32,
+        dz : Int32,
+      ) : {Float64, SwimEscapePlan}?
+        head = feet.plus(0, 1, 0)
+        w1 = feet.plus(dx, 0, dz)
+        w1_head = w1.plus(0, 1, 0)
+        w1_floor = w1.plus(0, -1, 0)
+        w2 = feet.plus(dx * 2, 0, dz * 2)
+        w2_head = w2.plus(0, 1, 0)
+        w2_floor = w2.plus(0, -1, 0)
+
+        return nil unless world.solid?(w1_floor) && !Nav::Hazards.hazard?(world.block_name(w1_floor))
+
+        w1_name = world.block_name(w1)
+        w1h_name = world.block_name(w1_head)
+        return nil unless w1_name && w1h_name
+        return nil if Nav::Hazards.hazard?(w1_name) || Nav::Hazards.hazard?(w1h_name)
+
+        allowed_w1 = Set{feet, head, w1, w1_head, w2, w2_head}
+        w1_digs = [] of Nav::BlockPos
+        w1_cost = 0.0
+
+        [{w1_head, w1h_name}, {w1, w1_name}].each do |cell, cname|
+          next if world.passable?(cell)
+          return nil unless Nav::Hazards.breakable?(cname)
+          return nil if adjacent_lava?(world, cell)
+          return nil if adjacent_water_outside?(world, cell, allowed_w1)
+          w1_digs << cell
+          w1_cost += Nav::Hazards.dig_cost(cname)
+        end
+
+        # Prefer a 2-deep pocket into dry space or solid rock, sealing w1_head behind the bot.
+        if world.solid?(w2_floor) && !Nav::Hazards.hazard?(world.block_name(w2_floor))
+          w2_name = world.block_name(w2)
+          w2h_name = world.block_name(w2_head)
+          if w2_name && w2h_name && !Nav::Hazards.hazard?(w2_name) && !Nav::Hazards.hazard?(w2h_name)
+            if world.passable?(w2) && !world.water?(w2) && breathable_air?(world, w2_head)
+              return {w1_cost, SwimEscapePlan.new(SwimEscapeKind::DigAirPocket, target: w2, dig_targets: w1_digs, seal_pos: w1_head)}
+            end
+
+            allowed_w2 = Set{w1, w1_head, w2, w2_head}
+            w2_ok = true
+            w2_digs = w1_digs.dup
+            w2_cost = w1_cost
+            [{w2_head, w2h_name}, {w2, w2_name}].each do |cell, cname|
+              if world.passable?(cell)
+                w2_ok = false if world.water?(cell)
+              else
+                if !Nav::Hazards.breakable?(cname) || adjacent_lava?(world, cell) || adjacent_water_outside?(world, cell, allowed_w2)
+                  w2_ok = false
+                else
+                  w2_digs << cell
+                  w2_cost += Nav::Hazards.dig_cost(cname)
+                end
+              end
+            end
+            if w2_ok && !w2_digs.empty?
+              return {w2_cost, SwimEscapePlan.new(SwimEscapeKind::DigAirPocket, target: w2, dig_targets: w2_digs, seal_pos: w1_head)}
+            end
+          end
+        end
+
+        # Fallback: 1-deep pocket into solid rock, sealing the original head block.
+        if w1_digs.size == 2
+          return {w1_cost + 100.0, SwimEscapePlan.new(SwimEscapeKind::DigAirPocket, target: w1, dig_targets: w1_digs, seal_pos: head)}
+        end
+
+        nil
+      end
+
+      def self.plan_swim_escape(
+        world : Nav::WorldView,
+        feet : Nav::BlockPos,
+        max_radius : Int32 = 5,
+        max_climb : Int32 = 16,
+        urgent_pocket : Bool = false,
+      ) : SwimEscapePlan
+        head = feet.plus(0, 1, 0)
+        return SwimEscapePlan.new(SwimEscapeKind::AlreadyDry) if breathable_air?(world, head)
+
+        open_air_y = find_air_above(world, feet.x, feet.y + 1, feet.z, max_climb)
+        open_plan = open_air_y ? SwimEscapePlan.new(SwimEscapeKind::SwimUpOpen, target: Nav::BlockPos.new(feet.x, open_air_y, feet.z), air_y: open_air_y) : nil
+
+        if open_plan && (!urgent_pocket || (open_air_y.not_nil! - (feet.y + 1)) <= 4)
+          return open_plan
+        end
+
+        # Search nearby passable water/air columns for the nearest reachable air opening.
+        queue = Deque(Tuple(Nav::BlockPos, Int32)).new
+        visited = Set{feet}
+        queue << {feet, 0}
+        best_col_plan : SwimEscapePlan? = nil
+        best_col_cost = Int32::MAX
+
+        until queue.empty?
+          cur, steps = queue.shift
+          next if steps >= max_radius
+
+          [{1, 0}, {-1, 0}, {0, 1}, {0, -1}].each do |dx, dz|
+            [0, 1, -1].each do |dy|
+              nxt = cur.plus(dx, dy, dz)
+              next if visited.includes?(nxt)
+              next if (nxt.x - feet.x).abs > max_radius || (nxt.z - feet.z).abs > max_radius || (nxt.y - feet.y).abs > max_radius
+              if dy == 1
+                hr = cur.plus(0, 2, 0)
+                next unless world.passable?(hr) && !Nav::Hazards.hazard?(world.block_name(hr))
+              end
+              next unless world.passable?(nxt) && world.passable?(nxt.plus(0, 1, 0))
+              next if Nav::Hazards.hazard?(world.block_name(nxt)) || Nav::Hazards.hazard?(world.block_name(nxt.plus(0, 1, 0)))
+
+              visited.add(nxt)
+              next_steps = steps + 1
+              if col_air_y = find_air_above(world, nxt.x, nxt.y + 1, nxt.z, max_climb)
+                cost = next_steps + (col_air_y - (nxt.y + 1))
+                if cost < best_col_cost
+                  best_col_cost = cost
+                  best_col_plan = SwimEscapePlan.new(SwimEscapeKind::MoveToAirColumn, target: nxt, air_y: col_air_y)
+                end
+              end
+              queue << {nxt, next_steps}
+            end
+          end
+        end
+
+        if best_col_plan && (!urgent_pocket || best_col_cost <= 6)
+          return best_col_plan
+        end
+
+        # Check breakable ceiling above head for air.
+        ceiling_plan : SwimEscapePlan? = nil
+        c1 = feet.plus(0, 2, 0)
+        c1_name = world.block_name(c1)
+        if c1_name && world.solid?(c1) && Nav::Hazards.breakable?(c1_name) && !adjacent_lava?(world, c1)
+          if air1 = find_air_above(world, feet.x, feet.y + 3, feet.z, max_climb)
+            ceiling_plan = SwimEscapePlan.new(SwimEscapeKind::DigCeiling, target: c1, dig_targets: [c1], air_y: air1)
+          else
+            c2 = feet.plus(0, 3, 0)
+            c2_name = world.block_name(c2)
+            if c2_name && world.solid?(c2) && Nav::Hazards.breakable?(c2_name) && !adjacent_lava?(world, c2)
+              if air2 = find_air_above(world, feet.x, feet.y + 4, feet.z, max_climb)
+                ceiling_plan = SwimEscapePlan.new(SwimEscapeKind::DigCeiling, target: c1, dig_targets: [c1, c2], air_y: air2)
+              end
+            end
+          end
+        end
+
+        return ceiling_plan if ceiling_plan && !urgent_pocket
+
+        # Dig a sideways air pocket into solid rock and seal the water side.
+        best_pocket : {Float64, SwimEscapePlan}? = nil
+        [{1, 0}, {-1, 0}, {0, 1}, {0, -1}].each do |dx, dz|
+          if cand = side_pocket_for(world, feet, dx, dz)
+            if best_pocket.nil? || cand[0] < best_pocket[0]
+              best_pocket = cand
+            end
+          end
+        end
+        return best_pocket[1] if best_pocket
+
+        return open_plan if open_plan
+        return best_col_plan if best_col_plan
+        return ceiling_plan if ceiling_plan
+
+        if c1_name && world.solid?(c1) && Nav::Hazards.breakable?(c1_name) && !adjacent_lava?(world, c1)
+          return SwimEscapePlan.new(SwimEscapeKind::DigCeiling, target: c1, dig_targets: [c1])
+        end
+
+        SwimEscapePlan.new(SwimEscapeKind::FallbackJump)
+      end
+
       def self.evaluate_nether(
         dimension : String,
         health : Float64,
@@ -171,7 +417,8 @@ module RosegoldDragon
         feet = loc.block
         health = bot.health.to_f64
         food = bot.food.to_i32
-        head_in_water = bot.world.eye_in_water?(bot.eyes)
+        eye_blk = bot.block_at(bot.eyes.block).try(&.name)
+        head_in_water = bot.world.eye_in_water?(bot.eyes) || (!eye_blk.nil? && Nav::WorldView.water_block?(eye_blk))
 
         feet_blk = bot.block_at(feet).try(&.name)
         head_blk = bot.block_at(feet.up).try(&.name)
@@ -344,11 +591,182 @@ module RosegoldDragon
         kind
       end
 
+      private def self.head_in_air?(bot) : Bool
+        return false unless bot.connected?
+        return false if bot.world.eye_in_water?(bot.eyes)
+        eye_blk = bot.block_at(bot.eyes.block).try(&.name)
+        return false unless eye_blk
+        !Nav::WorldView.water_block?(eye_blk)
+      end
+
+      private def self.find_placement_support(bot, target : Nav::BlockPos) : {Rosegold::Vec3i, BlockFace}?
+        candidates = [
+          {0, -1, 0, BlockFace::Top},
+          {-1, 0, 0, BlockFace::East},
+          {1, 0, 0, BlockFace::West},
+          {0, 0, -1, BlockFace::South},
+          {0, 0, 1, BlockFace::North},
+          {0, 1, 0, BlockFace::Bottom},
+        ]
+        candidates.each do |dx, dy, dz, face|
+          vec = Rosegold::Vec3i.new(target.x + dx, target.y + dy, target.z + dz)
+          blk = bot.block_at(vec)
+          next unless blk
+          next if Nav::WorldView.non_solid_block?(blk.name)
+          return {vec, face}
+        end
+        nil
+      end
+
+      private def self.swim_hold_rise(bot, ticks : Int32, deadline : Time::Instant) : Nil
+        start_y = bot.location.y
+        ticks.times do |i|
+          break unless bot.connected? && !bot.dead? && Time.instant < deadline
+          break if head_in_air?(bot)
+          # Re-queue jump every tick because rosegold clears jump_queued when on_ground? is true,
+          # even when standing at the bottom of water.
+          bot.start_jump
+          bot.wait_tick
+          break if i >= 10 && bot.location.y <= start_y + 0.05
+        end
+      end
+
+      private def self.seal_pocket_block(bot, pos : Nav::BlockPos) : Nil
+        return unless bot.connected? && !bot.dead?
+        vec = Rosegold::Vec3i.new(pos.x, pos.y, pos.z)
+        cur = bot.block_at(vec)
+        return if cur && !Nav::WorldView.non_solid_block?(cur.name)
+        return unless InventoryMgr.pick_disposable_scaffold(bot) || InventoryMgr.pick_scaffold_block(bot)
+        if support = find_placement_support(bot, pos)
+          against, face = support
+          bot.stop_digging
+          bot.wait_tick if bot.connected?
+          bot.place_block_against(against, face)
+          bot.wait_ticks(2) if bot.connected?
+        end
+      end
+
+      private def self.move_to_dry_bank(bot, world : Nav::WorldView, deadline : Time::Instant) : Nil
+        return unless bot.connected? && !bot.dead? && Time.instant < deadline
+        feet_vec = bot.location.block
+        feet = Nav::BlockPos.new(feet_vec.x, feet_vec.y, feet_vec.z)
+        return unless world.water?(feet) || Nav::Hazards.water_depth(world, feet, 2) >= 2
+
+        best : Nav::BlockPos? = nil
+        best_dist = Float64::INFINITY
+        (-4..4).each do |dx|
+          (-4..4).each do |dz|
+            next if dx == 0 && dz == 0
+            (-1..1).each do |dy|
+              cand = feet.plus(dx, dy, dz)
+              floor = cand.plus(0, -1, 0)
+              next unless world.solid?(floor) && !Nav::Hazards.hazard?(world.block_name(floor))
+              next unless breathable_air?(world, cand) && breathable_air?(world, cand.plus(0, 1, 0))
+              dist = Math.hypot(dx.to_f64, dz.to_f64) + dy.abs * 0.5
+              if dist < best_dist
+                best_dist = dist
+                best = cand
+              end
+            end
+          end
+        end
+
+        return unless bank = best
+        2.times do
+          break unless bot.connected? && !bot.dead?
+          bot.start_jump
+          bot.wait_tick
+        end
+        begin
+          bot.start_jump
+          bot.move_to(Rosegold::Vec3d.new(bank.x + 0.5, bank.y.to_f64, bank.z + 0.5), stuck_timeout_ticks: 20)
+        rescue Rosegold::Physics::MovementStuck
+          bot.wait_ticks(2) if bot.connected?
+        ensure
+          bot.stop_jump if bot.connected?
+        end
+      end
+
       private def self.react_swim_up(bot) : Nil
         bot.stop_digging
-        bot.start_jump
-        bot.wait_ticks(12) if bot.connected?
-        bot.stop_jump
+        world = Nav::RosegoldWorldView.new(bot)
+        deadline = Time.instant + 12.seconds
+        start_health = bot.health.to_f64
+
+        begin
+          while bot.connected? && !bot.dead? && Time.instant < deadline
+            break if head_in_air?(bot)
+
+            feet_vec = bot.location.block
+            feet = Nav::BlockPos.new(feet_vec.x, feet_vec.y, feet_vec.z)
+            cur_health = bot.health.to_f64
+            urgent_pocket = cur_health < start_health || cur_health <= 10.0
+
+            plan = plan_swim_escape(world, feet, max_radius: 5, max_climb: 16, urgent_pocket: urgent_pocket)
+            case plan.kind
+            when SwimEscapeKind::AlreadyDry
+              break if head_in_air?(bot)
+              swim_hold_rise(bot, 15, deadline)
+            when SwimEscapeKind::SwimUpOpen
+              swim_hold_rise(bot, 40, deadline)
+            when SwimEscapeKind::MoveToAirColumn
+              if target = plan.target
+                2.times do
+                  break unless bot.connected? && !bot.dead?
+                  bot.start_jump
+                  bot.wait_tick
+                end
+                begin
+                  bot.start_jump
+                  bot.move_to(Rosegold::Vec3d.new(target.x + 0.5, target.y.to_f64, target.z + 0.5), stuck_timeout_ticks: 20)
+                rescue Rosegold::Physics::MovementStuck
+                  bot.wait_ticks(2) if bot.connected?
+                end
+                swim_hold_rise(bot, 20, deadline)
+              else
+                swim_hold_rise(bot, 15, deadline)
+              end
+            when SwimEscapeKind::DigCeiling
+              plan.dig_targets.each do |pos|
+                break unless bot.connected? && !bot.dead? && Time.instant < deadline
+                dig_cell(bot, pos, deadline)
+              end
+              swim_hold_rise(bot, 25, deadline)
+            when SwimEscapeKind::DigAirPocket
+              plan.dig_targets.each do |pos|
+                break unless bot.connected? && !bot.dead? && Time.instant < deadline
+                dig_cell(bot, pos, deadline)
+              end
+              if target = plan.target
+                begin
+                  bot.move_to(Rosegold::Vec3d.new(target.x + 0.5, target.y.to_f64, target.z + 0.5), stuck_timeout_ticks: 20)
+                rescue Rosegold::Physics::MovementStuck
+                  bot.wait_ticks(2) if bot.connected?
+                end
+                if seal = plan.seal_pos
+                  seal_pocket_block(bot, seal)
+                  lower_seal = seal.plus(0, -1, 0)
+                  now_feet_vec = bot.location.block
+                  now_feet = Nav::BlockPos.new(now_feet_vec.x, now_feet_vec.y, now_feet_vec.z)
+                  if lower_seal != now_feet && world.water?(lower_seal)
+                    seal_pocket_block(bot, lower_seal)
+                  end
+                end
+                15.times do
+                  break unless bot.connected? && !bot.dead? && Time.instant < deadline
+                  break if head_in_air?(bot)
+                  bot.wait_tick
+                end
+              end
+            when SwimEscapeKind::FallbackJump
+              swim_hold_rise(bot, 15, deadline)
+            end
+          end
+
+          move_to_dry_bank(bot, world, deadline) if bot.connected? && !bot.dead? && head_in_air?(bot)
+        ensure
+          bot.stop_jump if bot.connected?
+        end
       end
 
       private def self.react_escape_fire_lava(bot) : Nil
@@ -534,7 +952,7 @@ module RosegoldDragon
         end
       end
 
-      private def self.dig_cell(bot, pos : Nav::BlockPos) : Nil
+      private def self.dig_cell(bot, pos : Nav::BlockPos, deadline : Time::Instant? = nil) : Nil
         vec = Rosegold::Vec3i.new(pos.x, pos.y, pos.z)
         blk = bot.block_at(vec)
         return unless blk && !Nav::WorldView.non_solid_block?(blk.name)
@@ -548,7 +966,8 @@ module RosegoldDragon
         begin
           bot.start_digging
           (est + 15).times do
-            break unless bot.connected?
+            break unless bot.connected? && !bot.dead?
+            break if deadline && Time.instant >= deadline
             bot.wait_tick
             chk = bot.block_at(vec)
             break if chk.nil? || Nav::WorldView.non_solid_block?(chk.name)
@@ -556,7 +975,7 @@ module RosegoldDragon
         ensure
           bot.stop_digging if bot.connected?
         end
-        bot.wait_tick if bot.connected?
+        bot.wait_tick if bot.connected? && !bot.dead?
       end
 
       private def self.react_eat(bot, inv : Hash(String, Int32)) : Nil

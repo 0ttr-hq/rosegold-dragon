@@ -1,5 +1,7 @@
 require "json"
 require "./memory"
+require "../nav/world_view"
+require "../nav/hazards"
 require "../skills/inventory_mgr"
 
 module RosegoldDragon
@@ -74,6 +76,8 @@ module RosegoldDragon
         property death_age_seconds : Int32?
         property death_distance : Float64?
         property death_recovery_attempts : Int32
+        property death_cause_drowning : Bool
+        property death_waypoint_hazardous : Bool
         property explore_direction : String
 
         def initialize(
@@ -104,6 +108,8 @@ module RosegoldDragon
           @death_age_seconds : Int32? = nil,
           @death_distance : Float64? = nil,
           @death_recovery_attempts : Int32 = 0,
+          @death_cause_drowning : Bool = false,
+          @death_waypoint_hazardous : Bool = false,
           @explore_direction : String = "east",
         )
         end
@@ -134,6 +140,14 @@ module RosegoldDragon
         return false unless dimension.lchop("minecraft:") == "overworld"
         tod = time_of_day.abs % 24_000_i64
         tod >= 12_500_i64 && tod <= 23_000_i64
+      end
+
+      def self.death_waypoint_hazardous?(world : Nav::WorldView, pos : Nav::BlockPos) : Bool
+        head = pos.plus(0, 1, 0)
+        world.water?(pos) ||
+          world.water?(head) ||
+          Nav::Hazards.lethal?(world.block_name(pos)) ||
+          Nav::Hazards.lethal?(world.block_name(head))
       end
 
       def self.evaluate(
@@ -418,6 +432,8 @@ module RosegoldDragon
             raw_iron: raw_iron,
             iron_deficit: iron_deficit,
           )
+        elsif flags.death_cause_drowning || flags.death_waypoint_hazardous
+          memory.delete("death")
         elsif (death_wp = memory.get("death")) &&
               death_wp.dimension == dim &&
               !flags.death_distance.nil? && flags.death_distance.not_nil! <= 80.0 &&
