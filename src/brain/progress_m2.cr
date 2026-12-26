@@ -504,7 +504,7 @@ module RosegoldDragon
           end
         elsif (!has_stone_pick || !has_sword || !has_furnace) &&
               cobble < (has_stone_pick ? 0 : 3) + (has_sword ? 0 : 2) + (has_furnace ? 0 : 8)
-          needed = (has_stone_pick ? 0 : 3) + (has_sword ? 0 : 2) + (has_furnace ? 0 : 8) - cobble
+          needed = Math.min(64, (has_stone_pick ? 0 : 3) + (has_sword ? 0 : 2) + (has_furnace ? 0 : 8) - cobble + 4)
           "gather_blocks {\"name\": \"cobblestone\", \"count\": #{needed}}"
         elsif !has_stone_pick
           "craft_item {\"item\": \"stone_pickaxe\"}"
@@ -537,7 +537,7 @@ module RosegoldDragon
         elsif !has_shield && iron_ingots >= 1
           "craft_item {\"item\": \"shield\"}"
         elsif cobble < 32
-          "gather_blocks {\"name\": \"cobblestone\", \"count\": #{32 - cobble}}"
+          "gather_blocks {\"name\": \"cobblestone\", \"count\": #{Math.min(64, 32 - cobble + 4)}}"
         else
           "build_portal {\"method\": \"auto\"}"
         end

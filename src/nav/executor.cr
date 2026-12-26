@@ -105,7 +105,11 @@ module RosegoldDragon
           end
           begin
             if ppos = step.place_pos
-              picked = Skills::InventoryMgr.pick_cobblestone_or_scaffold(bot, cobble_only: in_nether_profile)
+              picked = if in_nether_profile
+                         Skills::InventoryMgr.pick_cobblestone_or_scaffold(bot, cobble_only: true)
+                       else
+                         Skills::InventoryMgr.pick_disposable_scaffold(bot, reserve_cobble: options.reserve_cobblestone)
+                       end
               if picked
                 if support = find_placement_support(bot, ppos)
                   against, face = support
@@ -122,7 +126,12 @@ module RosegoldDragon
           end
         when MoveKind::Pillar
           if ppos = step.place_pos
-            if Skills::InventoryMgr.pick_scaffold_block(bot)
+            picked = if in_nether_profile
+                       Skills::InventoryMgr.pick_scaffold_block(bot)
+                     else
+                       Skills::InventoryMgr.pick_disposable_scaffold(bot, reserve_cobble: options.reserve_cobblestone)
+                     end
+            if picked
               center = Rosegold::Vec3d.new(ppos.x + 0.5, bot.location.y, ppos.z + 0.5)
               bot.move_to(center, stuck_timeout_ticks: 20)
               bot.stop_digging

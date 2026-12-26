@@ -47,6 +47,10 @@ module RosegoldDragon
         food_before = InventoryMgr.total_food_count(InventoryMgr.snapshot_inventory(bot))
         blacklist = Set(UInt32).new
 
+        clean_filter = mob_type.lchop("minecraft:").downcase
+        is_food_hunt = clean_filter == "food" || clean_filter == "passive" || clean_filter == "any" || PASSIVE_FOOD_MOBS.includes?(clean_filter)
+        loot_collected = false
+
         while bot.connected? && !bot.dead? && kills < count && Time.instant < deadline
           Safety.check_and_react(bot, trace)
           break unless bot.connected? && !bot.dead?
@@ -60,6 +64,7 @@ module RosegoldDragon
           cd_ticks = cooldown_ticks_for(weapon)
           target_id = target.id
           last_pos = target.position
+          food_before_kill = InventoryMgr.total_food_count(InventoryMgr.snapshot_inventory(bot))
           mob_deadline = Time.instant + 15.seconds
           stuck_count = 0
 
@@ -70,7 +75,8 @@ module RosegoldDragon
             ent = bot.entity(target_id)
             if ent.nil?
               kills += 1
-              collect_loot_near(bot, last_pos)
+              got = collect_loot_near(bot, last_pos, food_before_kill, is_food_hunt, trace)
+              loot_collected = true if got
               break
             end
 
@@ -134,22 +140,27 @@ module RosegoldDragon
         # Opportunistically pick up any nearby food item drops left on the ground
         food_after = InventoryMgr.total_food_count(InventoryMgr.snapshot_inventory(bot))
         if food_after == food_before && kills > 0
-          collect_loot_near(bot, bot.location)
+          got = collect_loot_near(bot, bot.location, food_before, is_food_hunt, trace)
+          loot_collected = true if got
           food_after = InventoryMgr.total_food_count(InventoryMgr.snapshot_inventory(bot))
         end
-        food_gained = food_after - food_before
-        ok = kills > 0 || food_gained > 0
+        food_gained = Math.max(0, food_after - food_before)
+        loot_collected = true if food_gained > 0
+        ok = !bot.dead? && (is_food_hunt ? food_gained > 0 : (kills > 0 || food_gained > 0))
 
         details = {
-          "mob_type"    => JSON::Any.new(mob_type),
-          "requested"   => JSON::Any.new(count.to_i64),
-          "kills"       => JSON::Any.new(kills.to_i64),
-          "food_before" => JSON::Any.new(food_before.to_i64),
-          "food_after"  => JSON::Any.new(food_after.to_i64),
-          "food_gained" => JSON::Any.new(food_gained.to_i64),
+          "mob_type"       => JSON::Any.new(mob_type),
+          "requested"      => JSON::Any.new(count.to_i64),
+          "kills"          => JSON::Any.new(kills.to_i64),
+          "food_before"    => JSON::Any.new(food_before.to_i64),
+          "food_after"     => JSON::Any.new(food_after.to_i64),
+          "food_gained"    => JSON::Any.new(food_gained.to_i64),
+          "loot_collected" => JSON::Any.new(loot_collected),
         }
         summary = if ok
                     "Hunted #{kills}/#{count} #{mob_type} (food #{food_before}->#{food_after})"
+                  elsif kills > 0 && is_food_hunt
+                    "Hunted #{kills}/#{count} #{mob_type} but collected no food drops (food #{food_before}->#{food_after})"
                   else
                     "No #{mob_type} mobs hunted within 64m (food #{food_before}); call explore(distance=24) to search new terrain"
                   end
@@ -210,25 +221,62 @@ module RosegoldDragon
         ToolExecution.new(ate, summary, details)
       end
 
-      private def self.collect_loot_near(bot, pos : Rosegold::Vec3d) : Nil
-        begin
-          bot.move_to(pos.with_y(bot.location.y), stuck_timeout_ticks: 20)
-        rescue Rosegold::Physics::MovementStuck
-          # Continue to item scan
-        end
-
-        18.times do
-          break unless bot.connected?
-          if item_ent = bot.nearest_entity(max_distance: 6.0) { |e| e.type == "item" }
-            begin
-              bot.move_to(item_ent.position.with_y(bot.location.y), stuck_timeout_ticks: 15)
-            rescue Rosegold::Physics::MovementStuck
-              bot.wait_tick
-            end
-          else
-            bot.wait_tick
+      private def self.collect_loot_near(
+        bot,
+        pos : Rosegold::Vec3d,
+        food_before_kill : Int32,
+        track_food : Bool,
+        trace : Telemetry::Trace?,
+      ) : Bool
+        loc = bot.location
+        horiz = Math.hypot(pos.x - loc.x, pos.z - loc.z)
+        if horiz > 3.0 || (pos.y - loc.y).abs >= 0.8
+          goal = Nav::BlockPos.new(pos.x.floor.to_i32, pos.y.floor.to_i32, pos.z.floor.to_i32)
+          opts = Nav::PathOptions.new(allow_dig: false, allow_bridge: false, allow_pillar: false, max_nodes: 1200, goal_tolerance: 1)
+          Nav::Executor.navigate_to(bot, goal, trace, opts)
+        else
+          begin
+            bot.move_to(pos.with_y(loc.y), stuck_timeout_ticks: 20)
+          rescue Rosegold::Physics::MovementStuck
+            # Continue to item wait loop
           end
         end
+
+        waited = 0
+        empty_ticks = 0
+        while bot.connected? && !bot.dead? && waited < 45
+          if item_ent = bot.nearest_entity(max_distance: 8.0) { |e| e.type == "item" }
+            empty_ticks = 0
+            cur = bot.location
+            idist = Math.hypot(item_ent.position.x - cur.x, item_ent.position.z - cur.z)
+            if idist > 3.5 || (item_ent.position.y - cur.y).abs >= 0.8
+              igoal = Nav::BlockPos.new(item_ent.position.x.floor.to_i32, item_ent.position.y.floor.to_i32, item_ent.position.z.floor.to_i32)
+              iopts = Nav::PathOptions.new(allow_dig: false, allow_bridge: false, allow_pillar: false, max_nodes: 800, goal_tolerance: 0)
+              Nav::Executor.navigate_to(bot, igoal, trace, iopts)
+            else
+              begin
+                bot.move_to(item_ent.position.with_y(cur.y), stuck_timeout_ticks: 15)
+              rescue Rosegold::Physics::MovementStuck
+                bot.start_jump
+                bot.wait_ticks(4) if bot.connected?
+                bot.stop_jump if bot.connected?
+              end
+            end
+            bot.wait_ticks(2) if bot.connected?
+            waited += 4
+          else
+            if track_food && InventoryMgr.total_food_count(InventoryMgr.snapshot_inventory(bot)) > food_before_kill
+              break
+            end
+            bot.wait_ticks(2) if bot.connected?
+            waited += 2
+            empty_ticks += 2
+            break if waited >= 25 && empty_ticks >= 10
+          end
+        end
+
+        bot.wait_ticks(2) if bot.connected?
+        InventoryMgr.total_food_count(InventoryMgr.snapshot_inventory(bot)) > food_before_kill
       end
     end
   end

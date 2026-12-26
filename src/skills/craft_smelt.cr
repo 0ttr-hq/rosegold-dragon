@@ -38,6 +38,24 @@ module RosegoldDragon
         # Auto-craft missing intermediate planks and sticks in 2x2 inventory
         ensure_intermediates(bot, resolved, count)
 
+        pre_inv = InventoryMgr.snapshot_inventory(bot)
+        pre_missing = missing_ingredients(resolved, count, pre_inv)
+        unless pre_missing.empty?
+          return ToolExecution.new(
+            false,
+            format_missing_summary(resolved, pre_missing),
+            {
+              "item"            => JSON::Any.new(resolved),
+              "requested"       => JSON::Any.new(count.to_i64),
+              "crafted"         => JSON::Any.new(0_i64),
+              "inventory_after" => JSON::Any.new(pre_inv.fetch(resolved, 0).to_i64),
+              "placed_table"    => JSON::Any.new(false),
+            },
+          )
+        end
+
+        needed_cobble = required_ingredients(resolved, count, pre_inv).fetch("cobblestone", 0)
+
         {% if @top_level.has_constant?("Rosegold") %}
           table_pos : Rosegold::Vec3i? = nil
         {% else %}
@@ -53,7 +71,7 @@ module RosegoldDragon
           end
 
           table_pos, placed_table = find_or_place_station(bot, "crafting_table", trace)
-          if table_pos && !navigate_near(bot, table_pos, trace)
+          if table_pos && !navigate_near(bot, table_pos, trace, reserve_cobblestone: needed_cobble)
             # Existing table is unreachable (e.g. up on the surface while underground);
             # craft and place a fresh crafting_table right beside the bot.
             if bot.inventory.count("crafting_table") == 0
@@ -76,21 +94,40 @@ module RosegoldDragon
           end
         end
 
+        inv_before_craft = InventoryMgr.snapshot_inventory(bot)
+        missing_before_craft = missing_ingredients(resolved, count, inv_before_craft)
+        unless missing_before_craft.empty?
+          return ToolExecution.new(
+            false,
+            format_missing_summary(resolved, missing_before_craft),
+            {
+              "item"            => JSON::Any.new(resolved),
+              "requested"       => JSON::Any.new(count.to_i64),
+              "crafted"         => JSON::Any.new(0_i64),
+              "inventory_after" => JSON::Any.new(inv_before_craft.fetch(resolved, 0).to_i64),
+              "placed_table"    => JSON::Any.new(placed_table),
+            },
+          )
+        end
+
         before_count = bot.inventory.count(resolved)
         placements = placements_for(resolved, count)
         crafted_ok = craft_single(bot, resolved, placements, table_pos)
 
         # If table crafting failed (e.g. ceiling/wall blocked line-of-sight to existing table),
-        # place a fresh crafting_table directly beside the bot and retry once.
+        # place a fresh crafting_table directly beside the bot and retry once if ingredients are present.
         if !crafted_ok && requires_table?(resolved) && bot.inventory.count(resolved) == before_count
-          if bot.inventory.count("crafting_table") == 0
-            ensure_intermediates(bot, "crafting_table", 1)
-            craft_single(bot, "crafting_table", 1, nil)
-          end
-          if local_pos = place_station_nearby(bot, "crafting_table", allow_clear: true)
-            table_pos = local_pos
-            placed_table = true
-            crafted_ok = craft_single(bot, resolved, placements, table_pos)
+          retry_missing = missing_ingredients(resolved, count, InventoryMgr.snapshot_inventory(bot))
+          if retry_missing.empty?
+            if bot.inventory.count("crafting_table") == 0
+              ensure_intermediates(bot, "crafting_table", 1)
+              craft_single(bot, "crafting_table", 1, nil)
+            end
+            if local_pos = place_station_nearby(bot, "crafting_table", allow_clear: true)
+              table_pos = local_pos
+              placed_table = true
+              crafted_ok = craft_single(bot, resolved, placements, table_pos)
+            end
           end
         end
 
@@ -119,7 +156,16 @@ module RosegoldDragon
           {% end %}
         end
 
-        summary = ok ? "Crafted #{delta}x #{resolved} (total=#{after_count})" : "Failed to craft #{resolved} (total=#{after_count})"
+        summary = if ok
+                    "Crafted #{delta}x #{resolved} (total=#{after_count})"
+                  else
+                    missing_after = missing_ingredients(resolved, count, InventoryMgr.snapshot_inventory(bot))
+                    if !missing_after.empty?
+                      format_missing_summary(resolved, missing_after)
+                    else
+                      "Failed to craft #{resolved} (total=#{after_count}, recipe or table interaction failed)"
+                    end
+                  end
         ToolExecution.new(ok, summary, details)
       end
 
@@ -136,6 +182,44 @@ module RosegoldDragon
 
       def self.requires_table?(item : String) : Bool
         !RECIPES_2X2.includes?(item)
+      end
+
+      def self.required_ingredients(item : String, count : Int32, inv : Hash(String, Int32)) : Hash(String, Int32)
+        pattern = pattern_for(item, inv)
+        return {} of String => Int32 unless pattern
+
+        batches = placements_for(item, count)
+        req = Hash(String, Int32).new(0)
+        pattern.each do |row|
+          row.each do |cell|
+            next unless cell
+            req[cell] += batches
+          end
+        end
+        req
+      end
+
+      def self.missing_ingredients(item : String, count : Int32, inv : Hash(String, Int32)) : Hash(String, {Int32, Int32})
+        missing = {} of String => {Int32, Int32}
+        required_ingredients(item, count, inv).each do |ing, need|
+          have = inv.fetch(ing, 0)
+          if have < need && ing.ends_with?("_planks")
+            if alt = InventoryMgr.best_plank_in(inv)
+              alt_have = inv.fetch(alt, 0)
+              have = alt_have if alt_have > have
+            end
+          end
+          missing[ing] = {have, need} if have < need
+        end
+        missing
+      end
+
+      def self.format_missing_summary(item : String, missing : Hash(String, {Int32, Int32})) : String
+        parts = missing.keys.sort.map do |ing|
+          have, need = missing[ing]
+          "#{ing} (have #{have}, need #{need})"
+        end
+        "Cannot craft #{item}: missing #{parts.join(", ")}"
       end
 
       private def self.placements_for(item : String, desired_count : Int32) : Int32
@@ -231,8 +315,10 @@ module RosegoldDragon
             # Fall back to manual pattern crafting
           end
 
-          # 2. Fallback: explicit craft_pattern
+          # 2. Fallback: explicit craft_pattern only when all ingredients are present
           inv = InventoryMgr.snapshot_inventory(bot)
+          per_craft = (item.ends_with?("_planks") || item == "stick" || item == "torch") ? 4 : 1
+          return false unless missing_ingredients(item, placements * per_craft, inv).empty?
           pattern = pattern_for(item, inv)
           return false unless pattern
 
@@ -241,6 +327,7 @@ module RosegoldDragon
             bot.wait_ticks(2) if bot.connected?
             bot.inventory.count(item) > before
           rescue
+            bot.wait_ticks(5) if bot.connected?
             false
           end
         end
@@ -522,12 +609,26 @@ module RosegoldDragon
           bot.inventory.count(block_name) > before
         end
 
-        def self.navigate_near(bot, target : Rosegold::Vec3i, trace : Telemetry::Trace?) : Bool
+        def self.navigate_near(
+          bot,
+          target : Rosegold::Vec3i,
+          trace : Telemetry::Trace?,
+          reserve_cobblestone : Int32 = 0,
+        ) : Bool
           dy = (target.y - bot.location.y.floor).abs
           return true if (target.centered_3d - bot.eyes).length <= 3.8 && dy <= 2
 
+          inv = InventoryMgr.snapshot_inventory(bot)
+          can_pillar = !InventoryMgr.best_disposable_scaffold(inv, reserve_cobble: reserve_cobblestone).nil?
+
           goal = Nav::BlockPos.new(target.x, target.y, target.z)
-          opts = Nav::PathOptions.new(allow_dig: true, allow_bridge: false, allow_pillar: true, goal_tolerance: 2)
+          opts = Nav::PathOptions.new(
+            allow_dig: true,
+            allow_bridge: false,
+            allow_pillar: can_pillar,
+            goal_tolerance: 2,
+            reserve_cobblestone: reserve_cobblestone,
+          )
           Nav::Executor.navigate_to(bot, goal, trace, opts)
           return true if (target.centered_3d - bot.eyes).length <= 4.0
 

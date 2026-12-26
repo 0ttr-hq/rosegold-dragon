@@ -74,6 +74,24 @@ module RosegoldDragon
         "gravel",
       ]
 
+      DISPOSABLE_SCAFFOLD_BLOCKS = [
+        "dirt",
+        "cobbled_deepslate",
+        "netherrack",
+        "sand",
+        "gravel",
+        "stone",
+        "oak_planks",
+        "spruce_planks",
+        "birch_planks",
+        "acacia_planks",
+        "dark_oak_planks",
+        "jungle_planks",
+        "cherry_planks",
+        "mangrove_planks",
+        "cobblestone",
+      ]
+
       PICKAXES = [
         "netherite_pickaxe",
         "diamond_pickaxe",
@@ -215,6 +233,13 @@ module RosegoldDragon
         SCAFFOLD_BLOCKS.find { |blk| inv.fetch(blk, 0) > 0 }
       end
 
+      def self.best_disposable_scaffold(inv : Hash(String, Int32), reserve_cobble : Int32 = 0) : String?
+        DISPOSABLE_SCAFFOLD_BLOCKS.find do |blk|
+          needed = blk == "cobblestone" ? Math.max(0, reserve_cobble) : 0
+          inv.fetch(blk, 0) > needed
+        end
+      end
+
       def self.total_scaffold_count(inv : Hash(String, Int32)) : Int32
         SCAFFOLD_BLOCKS.sum { |blk| Math.max(0, inv.fetch(blk, 0)) }
       end
@@ -307,6 +332,13 @@ module RosegoldDragon
       def self.pick_scaffold_block(bot) : String?
         inv = snapshot_inventory(bot)
         blk = best_scaffold(inv)
+        return nil unless blk
+        bot.inventory.pick(blk) ? blk : nil
+      end
+
+      def self.pick_disposable_scaffold(bot, reserve_cobble : Int32 = 0) : String?
+        inv = snapshot_inventory(bot)
+        blk = best_disposable_scaffold(inv, reserve_cobble: reserve_cobble)
         return nil unless blk
         bot.inventory.pick(blk) ? blk : nil
       end

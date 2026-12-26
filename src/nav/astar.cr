@@ -39,6 +39,7 @@ module RosegoldDragon
       property max_radius : Int32
       property goal_tolerance : Int32
       property hazard_profile : Hazards::Profile?
+      property reserve_cobblestone : Int32
 
       def initialize(
         @allow_dig : Bool = true,
@@ -48,6 +49,7 @@ module RosegoldDragon
         @max_radius : Int32 = 48,
         @goal_tolerance : Int32 = 1,
         @hazard_profile : Hazards::Profile? = nil,
+        @reserve_cobblestone : Int32 = 0,
       )
       end
     end
