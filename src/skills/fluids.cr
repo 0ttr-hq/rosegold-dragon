@@ -26,6 +26,62 @@ module RosegoldDragon
         {3, 0, 0}, {-3, 0, 0}, {0, 0, 3}, {0, 0, -3},
       ]
 
+      struct SourceCandidate
+        getter pos : Nav::BlockPos
+        getter air_above : Bool
+
+        def initialize(@pos : Nav::BlockPos, @air_above : Bool = false)
+        end
+      end
+
+      def self.default_max_time_s(fluid : String) : Int32
+        fluid.lchop("minecraft:").downcase == "lava" ? 240 : 60
+      end
+
+      def self.air_block?(name : String?) : Bool
+        return false unless name
+        clean = name.lchop("minecraft:")
+        clean == "air" || clean == "cave_air" || clean == "void_air"
+      end
+
+      def self.approach_waypoint(
+        from : Nav::BlockPos,
+        to : Nav::BlockPos,
+        max_leg : Int32 = 16,
+        max_drop : Int32 = 8,
+      ) : Nav::BlockPos
+        leg_limit = Math.max(1, max_leg)
+        drop_limit = Math.max(0, max_drop)
+        dx = (to.x - from.x).to_f64
+        dy = (to.y - from.y).to_f64
+        dz = (to.z - from.z).to_f64
+        dist = Math.sqrt(dx * dx + dy * dy + dz * dz)
+        return to if dist <= 1e-6
+
+        scale = dist > leg_limit ? (leg_limit.to_f64 / dist) : 1.0
+        step_x = (dx * scale).round.to_i32
+        step_y = (dy * scale).round.to_i32
+        step_z = (dz * scale).round.to_i32
+        step_y = -drop_limit if step_y < -drop_limit
+
+        from.plus(step_x, step_y, step_z)
+      end
+
+      def self.order_source_candidates(
+        candidates : Array(SourceCandidate),
+        bot_x : Float64,
+        bot_y : Float64,
+        bot_z : Float64,
+      ) : Array(SourceCandidate)
+        candidates.sort_by do |cand|
+          dx = (cand.pos.x + 0.5) - bot_x
+          dy = (cand.pos.y + 0.5) - bot_y
+          dz = (cand.pos.z + 0.5) - bot_z
+          dist_sq = dx * dx + dy * dy + dz * dz
+          {cand.air_above ? 0 : 1, dist_sq}
+        end
+      end
+
       def self.source_block?(
         name : String,
         properties : Hash(String, String),
@@ -41,13 +97,17 @@ module RosegoldDragon
         def self.find_source_blocks(bot, fluid : String, radius : Int32 = 48, limit : Int32 = 32) : Array(Rosegold::Vec3i)
           clean = fluid.lchop("minecraft:")
           hits = bot.find_blocks(clean, radius: radius, limit: limit)
-          sources = [] of Rosegold::Vec3i
+          candidates = [] of SourceCandidate
           hits.each do |snap|
             if source_block?(snap.name, snap.properties, clean)
-              sources << snap.position
+              above = bot.block_at(snap.position.up).try(&.name)
+              pos = Nav::BlockPos.new(snap.position.x, snap.position.y, snap.position.z)
+              candidates << SourceCandidate.new(pos, air_block?(above))
             end
           end
-          sources
+          loc = bot.location
+          ordered = order_source_candidates(candidates, loc.x, loc.y, loc.z)
+          ordered.map { |cand| Rosegold::Vec3i.new(cand.pos.x, cand.pos.y, cand.pos.z) }
         end
 
         def self.collect(
@@ -56,11 +116,12 @@ module RosegoldDragon
           trace : Telemetry::Trace? = nil,
           memory : Brain::Memory? = nil,
           max_radius : Int32 = 48,
-          max_time_s : Int32 = 60,
+          max_time_s : Int32? = nil,
         ) : ToolExecution
           clean = fluid.lchop("minecraft:").downcase
           filled_item = "#{clean}_bucket"
-          deadline = Time.instant + max_time_s.seconds
+          budget_s = max_time_s || default_max_time_s(clean)
+          deadline = Time.instant + budget_s.seconds
 
           if bot.inventory.count("bucket") <= 0
             return ToolExecution.new(false, "Cannot collect #{clean}: no empty bucket in inventory", {
@@ -72,9 +133,8 @@ module RosegoldDragon
           if sources.empty? && clean == "lava" && memory
             if wp = memory.get("lava_pool")
               if wp.dimension == bot.world.name.lchop("minecraft:")
-                goal = Nav::BlockPos.new(wp.x, wp.y, wp.z)
-                opts = Nav::PathOptions.new(allow_dig: true, allow_bridge: false, allow_pillar: false, goal_tolerance: 3)
-                Nav::Executor.navigate_to(bot, goal, trace, opts)
+                wp_vec = Rosegold::Vec3i.new(wp.x, wp.y, wp.z)
+                approach_source(bot, wp_vec, deadline, trace)
                 sources = find_source_blocks(bot, clean, radius: 16, limit: 16)
               end
             end
@@ -82,7 +142,8 @@ module RosegoldDragon
 
           if sources.empty?
             return ToolExecution.new(false, "No #{clean} source block found within #{max_radius} blocks", {
-              "fluid" => JSON::Any.new(clean),
+              "fluid"  => JSON::Any.new(clean),
+              "reason" => JSON::Any.new("no_path"),
             })
           end
 
@@ -95,27 +156,64 @@ module RosegoldDragon
           block_changed = false
           inv_changed = false
           target_pos = sources.first
+          failure_reason = "no_path"
+          profile = Nav::Hazards.profile(bot.world.name)
 
           sources.first(3).each do |src|
             break if attempts >= 3 || !bot.connected? || bot.dead? || Time.instant >= deadline
             target_pos = src
-            stands = stand_positions_around(bot, src)
+            approach_status = :ok
+
+            if (src.centered_3d - bot.location).length > 6.0
+              approach_status = approach_source(bot, src, deadline, trace)
+              if approach_status == :timeout
+                failure_reason = "timeout"
+                break
+              end
+              break unless bot.connected? && !bot.dead?
+            end
+
+            # Re-scan for closer sources within 8 blocks after approaching.
+            near_sources = find_source_blocks(bot, clean, radius: 8, limit: 16)
+            active_src = near_sources.first? || src
+            target_pos = active_src
+            if clean == "lava" && memory && active_src != src
+              memory.set("lava_pool", bot.world.name, active_src.x, active_src.y, active_src.z)
+            end
+
+            stands = stand_positions_around(bot, active_src)
 
             if stands.empty?
               attempts += 1
               Safety.check_and_react(bot, trace)
               break unless bot.connected? && !bot.dead?
 
-              goal = Nav::BlockPos.new(src.x, src.y, src.z)
-              opts = Nav::PathOptions.new(allow_dig: true, allow_bridge: false, allow_pillar: false, goal_tolerance: 3)
+              goal = Nav::BlockPos.new(active_src.x, active_src.y, active_src.z)
+              opts = Nav::PathOptions.new(
+                allow_dig: true,
+                allow_bridge: true,
+                allow_pillar: false,
+                max_nodes: 12000,
+                max_radius: 48,
+                goal_tolerance: 3,
+                hazard_profile: profile,
+              )
               Nav::Executor.navigate_to(bot, goal, trace, opts)
 
-              attempted, cur_inv, cur_blk, ok_result = try_collect_from_source(bot, src, clean, filled_item, attempts)
+              attempted, cur_inv, cur_blk, ok_result = try_collect_from_source(bot, active_src, clean, filled_item, attempts)
               if attempted
                 inv_changed = cur_inv
                 block_changed = cur_blk
               end
               return ok_result if ok_result
+
+              failure_reason = if attempted
+                                 "use_failed"
+                               elsif approach_status == :no_path && (active_src.centered_3d - bot.location).length > 6.0
+                                 "no_path"
+                               else
+                                 "no_stand"
+                               end
               next
             end
 
@@ -126,30 +224,137 @@ module RosegoldDragon
               break unless bot.connected? && !bot.dead?
 
               goal = Nav::BlockPos.new(stand.x, stand.y, stand.z)
-              opts = Nav::PathOptions.new(allow_dig: false, allow_bridge: false, allow_pillar: false, goal_tolerance: 1)
-              Nav::Executor.navigate_to(bot, goal, trace, opts)
+              walk_opts = Nav::PathOptions.new(
+                allow_dig: false,
+                allow_bridge: false,
+                allow_pillar: false,
+                max_nodes: 4000,
+                max_radius: 48,
+                goal_tolerance: 1,
+                hazard_profile: profile,
+              )
+              nav_ok = Nav::Executor.navigate_to(bot, goal, trace, walk_opts)
+              unless nav_ok
+                dig_opts = Nav::PathOptions.new(
+                  allow_dig: true,
+                  allow_bridge: true,
+                  allow_pillar: false,
+                  max_nodes: 12000,
+                  max_radius: 48,
+                  goal_tolerance: 1,
+                  hazard_profile: profile,
+                )
+                nav_ok = Nav::Executor.navigate_to(bot, goal, trace, dig_opts)
+              end
 
-              attempted, cur_inv, cur_blk, ok_result = try_collect_from_source(bot, src, clean, filled_item, attempts)
+              attempted, cur_inv, cur_blk, ok_result = try_collect_from_source(bot, active_src, clean, filled_item, attempts)
               if attempted
                 inv_changed = cur_inv
                 block_changed = cur_blk
               end
               return ok_result if ok_result
+
+              failure_reason = if attempted
+                                 "use_failed"
+                               elsif !nav_ok
+                                 "no_path"
+                               else
+                                 "out_of_reach"
+                               end
             end
           end
+
+          failure_reason = "timeout" if Time.instant >= deadline
+          final_dist = (target_pos.centered_3d - bot.location).length.round(1)
 
           details = {
             "fluid"         => JSON::Any.new(clean),
             "attempts"      => JSON::Any.new(attempts.to_i64),
             "inv_changed"   => JSON::Any.new(inv_changed),
             "block_changed" => JSON::Any.new(block_changed),
+            "reason"        => JSON::Any.new(failure_reason),
+            "distance"      => JSON::Any.new(final_dist),
             "pos"           => JSON::Any.new({
               "x" => JSON::Any.new(target_pos.x.to_i64),
               "y" => JSON::Any.new(target_pos.y.to_i64),
               "z" => JSON::Any.new(target_pos.z.to_i64),
             }),
           }
-          ToolExecution.new(false, "Failed to collect #{filled_item} after #{attempts} attempt(s) (inv_changed=#{inv_changed}, block_changed=#{block_changed})", details)
+          ToolExecution.new(false, "Failed to collect #{filled_item} after #{attempts} attempt(s) (reason=#{failure_reason}, dist=#{final_dist}, inv_changed=#{inv_changed}, block_changed=#{block_changed})", details)
+        end
+
+        private def self.approach_source(
+          bot,
+          src : Rosegold::Vec3i,
+          deadline : Time::Instant,
+          trace : Telemetry::Trace?,
+        ) : Symbol
+          src_center = src.centered_3d
+          to = Nav::BlockPos.new(src.x, src.y, src.z)
+          profile = Nav::Hazards.profile(bot.world.name)
+          stall_legs = 0
+
+          while bot.connected? && !bot.dead?
+            return :timeout if Time.instant >= deadline
+
+            dist_before = (src_center - bot.location).length
+            return :ok if dist_before <= 6.0
+
+            Safety.check_and_react(bot, trace)
+            return :no_path unless bot.connected? && !bot.dead?
+            return :timeout if Time.instant >= deadline
+
+            loc = bot.location
+            dist_before = (src_center - loc).length
+            return :ok if dist_before <= 6.0
+
+            feet_vec = loc.block
+            from = Nav::BlockPos.new(feet_vec.x, feet_vec.y, feet_vec.z)
+            world = Nav::RosegoldWorldView.new(bot)
+
+            full_span = Math.max((to.x - from.x).abs, Math.max((to.y - from.y).abs, (to.z - from.z).abs))
+            full_opts = Nav::PathOptions.new(
+              allow_dig: true,
+              allow_bridge: true,
+              allow_pillar: false,
+              max_nodes: 12000,
+              max_radius: Math.max(48, full_span + 12),
+              goal_tolerance: 3,
+              hazard_profile: profile,
+            )
+
+            if path = Nav::AStar.find_path(world, from, to, full_opts)
+              Nav::Executor.follow(bot, path, trace, to, full_opts)
+            else
+              wp = approach_waypoint(from, to, max_leg: 16, max_drop: 8)
+              if wp != to
+                leg_span = Math.max((wp.x - from.x).abs, Math.max((wp.y - from.y).abs, (wp.z - from.z).abs))
+                leg_opts = Nav::PathOptions.new(
+                  allow_dig: true,
+                  allow_bridge: true,
+                  allow_pillar: false,
+                  max_nodes: 12000,
+                  max_radius: Math.max(24, leg_span + 8),
+                  goal_tolerance: 3,
+                  hazard_profile: profile,
+                )
+                Nav::Executor.navigate_to(bot, wp, trace, leg_opts)
+              end
+            end
+
+            return :no_path unless bot.connected? && !bot.dead?
+            dist_after = (src_center - bot.location).length
+            return :ok if dist_after <= 6.0
+
+            if dist_before - dist_after < 1.0
+              stall_legs += 1
+              return :no_path if stall_legs >= 2
+            else
+              stall_legs = 0
+            end
+          end
+
+          :no_path
         end
 
         def self.place(

@@ -500,10 +500,10 @@ module RosegoldDragon
             unless dump_water_safely(bot, step.pos, trace)
               return {false, "water_dump_failed"}
             end
-            lava_exec = Fluids.collect(bot, "lava", trace: trace, memory: memory, max_radius: 48, max_time_s: 45)
+            lava_exec = Fluids.collect(bot, "lava", trace: trace, memory: memory, max_radius: 48, max_time_s: 240)
             return {false, "lava_collect_failed"} unless lava_exec.ok
           when :collect_lava
-            lava_exec = Fluids.collect(bot, "lava", trace: trace, memory: memory, max_radius: 48, max_time_s: 45)
+            lava_exec = Fluids.collect(bot, "lava", trace: trace, memory: memory, max_radius: 48, max_time_s: 240)
             return {false, "lava_collect_failed"} unless lava_exec.ok
           when :ready
             # Already holding a lava bucket.
