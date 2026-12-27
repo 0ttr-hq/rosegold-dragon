@@ -253,12 +253,16 @@ module RosegoldDragon
                     allow_dig: true,
                     allow_bridge: true,
                     allow_pillar: false,
-                    max_nodes: 12000,
-                    max_radius: Math.max(48, dist.to_i + 12),
+                    max_nodes: 24000,
+                    max_radius: Math.max(64, dist.to_i + 16),
                     goal_tolerance: 3,
                     hazard_profile: profile,
                   )
                   Nav::Executor.navigate_to(bot, goal, trace, nav_opts)
+                  # If we're still far, try the multi-leg approach used by Fluids.
+                  if bot.connected? && !bot.dead? && (wp_vec.centered_3d - bot.location).length > 8.0
+                    approach_res = Fluids.approach_source(bot, wp_vec, Time.instant + 120.seconds, trace)
+                  end
                   Fiber.yield
                   lava_sources = Fluids.find_source_blocks(bot, "lava", radius: 48, limit: 8)
                 end
