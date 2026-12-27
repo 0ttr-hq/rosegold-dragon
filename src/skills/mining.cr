@@ -189,13 +189,22 @@ module RosegoldDragon
           if is_lava_search
             record_nearby_lava(bot, effective_memory, radius: 24)
             if wp = effective_memory.get("lava_pool")
-              return lava_search_found_result(wp, blocks_dug, torches_placed, lava_plugged, water_plugged, bot.location.block.y)
+              wp_vec = Rosegold::Vec3i.new(wp.x, wp.y, wp.z)
+              dist_to_lava = (wp_vec.centered_3d - bot.location).length
+              if dist_to_lava <= 10.0
+                return lava_search_found_result(wp, blocks_dug, torches_placed, lava_plugged, water_plugged, bot.location.block.y)
+              end
+              # Lava is known but far away: dig toward it instead of returning.
+              goal_y = wp.y
             end
           end
 
           while bot.connected? && !bot.dead? && Time.instant < deadline
             if is_lava_search
-              break if effective_memory.has?("lava_pool")
+              if wp = effective_memory.get("lava_pool")
+                wp_vec = Rosegold::Vec3i.new(wp.x, wp.y, wp.z)
+                break if (wp_vec.centered_3d - bot.location).length <= 10.0
+              end
             else
               break if bot.inventory.count(item_key) >= target_total
             end
