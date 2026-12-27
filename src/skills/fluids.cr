@@ -490,7 +490,7 @@ module RosegoldDragon
         # was removed and the source is now reachable.  Complements the
         # vertical-only `dig_shaft_to_expose`.
         private def self.dig_toward_source(bot, src : Rosegold::Vec3i, trace : Telemetry::Trace?) : Bool
-          return dig_shaft_to_expose(bot, src, trace) if dig_shaft_to_expose(bot, src, trace)
+          return true if dig_shaft_to_expose(bot, src, trace)
 
           feet = bot.location.block
           dx = src.x - feet.x
