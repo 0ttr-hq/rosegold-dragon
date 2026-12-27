@@ -564,10 +564,20 @@ module RosegoldDragon
               return {false, "water_dump_failed"}
             end
             lava_exec = Fluids.collect(bot, "lava", trace: trace, memory: memory, max_radius: 48, max_time_s: 240)
-            return {false, "lava_collect_failed:#{lava_exec.details["reason"]?.try(&.as_s?) || "unknown"}"} unless lava_exec.ok
+            unless lava_exec.ok
+              reason = lava_exec.details["reason"]?.try(&.as_s?) || "unknown"
+              # Clear stale lava_pool waypoint when pathfinding fails so the
+              # planner searches for lava in a new direction next turn.
+              memory.try(&.delete("lava_pool")) if reason == "no_path" || reason == "timeout"
+              return {false, "lava_collect_failed:#{reason}"}
+            end
           when :collect_lava
             lava_exec = Fluids.collect(bot, "lava", trace: trace, memory: memory, max_radius: 48, max_time_s: 240)
-            return {false, "lava_collect_failed:#{lava_exec.details["reason"]?.try(&.as_s?) || "unknown"}"} unless lava_exec.ok
+            unless lava_exec.ok
+              reason = lava_exec.details["reason"]?.try(&.as_s?) || "unknown"
+              memory.try(&.delete("lava_pool")) if reason == "no_path" || reason == "timeout"
+              return {false, "lava_collect_failed:#{reason}"}
+            end
           when :ready
             # Already holding a lava bucket.
           end

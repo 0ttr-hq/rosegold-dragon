@@ -336,6 +336,7 @@ module RosegoldDragon
             exp_dir: exp_dir,
             next_dir: next_dir,
             lava_search_turns: flags.lava_search_turns,
+            memory: memory,
           )
         end
 
@@ -436,6 +437,7 @@ module RosegoldDragon
         exp_dir : String,
         next_dir : String,
         lava_search_turns : Int32 = 0,
+        memory : Memory? = nil,
       ) : {String, String}
         if in_nether
           return {"nether_travel {\"direction\": \"#{next_dir}\", \"distance\": 64, \"mode\": \"tunnel\"}", stage_fb}
@@ -443,6 +445,12 @@ module RosegoldDragon
 
         if stage == Stage::S3Portal
           next_explore_dir = CARDINALS[((CARDINALS.index(exp_dir) || 0) + 1) % 4]
+          # When build_portal keeps failing, the lava_pool waypoint is likely
+          # unreachable from the cast site.  Clear it so the bot searches for
+          # a fresh lava source in a new direction instead of looping.
+          if recommended.starts_with?("build_portal ") && memory
+            memory.delete("lava_pool")
+          end
           if is_night
             return s3_lava_search_step(lava_search_turns, next_explore_dir, true, in_shelter)
           elsif recommended.starts_with?("explore ")

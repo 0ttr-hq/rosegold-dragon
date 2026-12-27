@@ -132,6 +132,9 @@ describe RosegoldDragon::Brain::ProgressM2 do
     res_stag.recommended.should_not contain("build_portal")
     res_stag.recommended.should_not contain("obsidian")
     res_stag.recommended.should eq("explore {\"distance\": 64, \"direction\": \"south\"}")
+    # Stagnation should clear the stale lava_pool waypoint so the bot
+    # searches for lava in a new direction instead of looping.
+    mem_lava.has?("lava_pool").should be_false
 
     stag_explore = RosegoldDragon::Brain::ProgressM2::Flags.new(
       consecutive_same_rec: 3,
