@@ -93,6 +93,7 @@ module RosegoldDragon
       @nearby_gravel = false
       @lava_search_turns = 0
       @consecutive_gather_out_of_reach = 0
+      @lava_build_failures = 0
       @on_fire = false
     end
 
@@ -780,6 +781,7 @@ module RosegoldDragon
         exec = execute_move_to(bot, x, y, z)
         if is_m2 && (death_wp = @memory.get("death")) && death_wp.dimension == bot.world.name.lchop("minecraft:")
           dist_to_death = Math.sqrt((x - death_wp.x)**2 + (y - death_wp.y)**2 + (z - death_wp.z)**2)
+          # Count arrival (within 4 blocks) OR failure-to-arrive at the death waypoint
           if dist_to_death <= 4.0
             @death_recovery_attempts += 1
             if exec.ok && bot.connected? && !bot.dead?
@@ -797,6 +799,12 @@ module RosegoldDragon
               end
             end
             if exec.ok || @death_recovery_attempts >= 2
+              @memory.delete("death")
+            end
+          elsif dist_to_death <= 2.0
+            # Bot aimed at death spot but arrived slightly off; count it.
+            @death_recovery_attempts += 1
+            if @death_recovery_attempts >= 2
               @memory.delete("death")
             end
           end
@@ -878,14 +886,21 @@ module RosegoldDragon
         method = call.args["method"]?.try(&.as_s) || "auto"
         exec = Skills::Portal.build(bot, method: method, memory: @memory, trace: @trace)
         @portal_lit = true if exec.ok && exec.details["portal_lit"]?.try(&.as_bool?) == true
-        # When lava collection fails, clear the waypoint so the ladder switches
-        # to lava_search instead of repeating build_portal on unreachable lava.
+        # When lava collection fails repeatedly at the same spot, clear the
+        # waypoint so the ladder switches to lava_search for a new source.
+        # A single failure keeps the waypoint so build_portal can re-approach.
         if !exec.ok
           reason = exec.details["reason"]?.try(&.as_s?)
           if reason && reason.starts_with?("lava_collect_failed")
-            @memory.delete("lava_pool")
-            @nearby_lava = false
+            @lava_build_failures += 1
+            if @lava_build_failures >= 3
+              @memory.delete("lava_pool")
+              @nearby_lava = false
+              @lava_build_failures = 0
+            end
           end
+        else
+          @lava_build_failures = 0
         end
         exec
       when "enter_portal"
