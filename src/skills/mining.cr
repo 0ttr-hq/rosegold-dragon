@@ -425,7 +425,19 @@ module RosegoldDragon
           if is_lava_search
             record_nearby_lava(bot, effective_memory, radius: 24) if bot.connected? && !bot.dead?
             if wp = effective_memory.get("lava_pool")
-              return lava_search_found_result(wp, blocks_dug, torches_placed, lava_plugged, water_plugged, bot.location.block.y)
+              wp_vec = Rosegold::Vec3i.new(wp.x, wp.y, wp.z)
+              dist_to_lava = (wp_vec.centered_3d - bot.location).length
+              if dist_to_lava <= 10.0
+                return lava_search_found_result(wp, blocks_dug, torches_placed, lava_plugged, water_plugged, bot.location.block.y)
+              end
+              # Staircase couldn't reach lava (probably blocked by water).
+              # Try multi-leg approach as fallback.
+              if bot.connected? && !bot.dead? && !flooded
+                approach_res = Skills::Fluids.approach_source(bot, wp_vec, Time.instant + 120.seconds, trace)
+                if approach_res == :ok || (wp_vec.centered_3d - bot.location).length <= 10.0
+                  return lava_search_found_result(wp, blocks_dug, torches_placed, lava_plugged, water_plugged, bot.location.block.y)
+                end
+              end
             end
 
             returned = false
