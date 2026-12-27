@@ -227,7 +227,12 @@ module RosegoldDragon
             end
 
             record_nearby_lava(bot, effective_memory, radius: 24)
-            break if is_lava_search && effective_memory.has?("lava_pool")
+            if is_lava_search
+              if lp = effective_memory.get("lava_pool")
+                lp_vec = Rosegold::Vec3i.new(lp.x, lp.y, lp.z)
+                break if (lp_vec.centered_3d - bot.location).length <= 10.0
+              end
+            end
 
             # 1. Always mine visible ore first (skipped for lava_search).
             unless is_lava_search
