@@ -43,7 +43,7 @@ describe RosegoldDragon::Brain::MoveGuard do
     RosegoldDragon::Brain::MoveGuard.validate(-8.0, 65.0, -8.0, snap, "explore {\"distance\": 32}", [other]).allowed.should be_true
   end
 
-  it "rejects invented coordinates far from anchors and lava_pool beyond 24 vertical blocks" do
+  it "rejects invented coordinates far from anchors but allows lava_pool waypoint even beyond 24 vertical blocks" do
     mem = RosegoldDragon::Brain::Memory.new
     mem.set("lava_pool", "overworld", -38, 35, -41)
     snap = guard_snapshot(pos_y: 65.0, mem: mem)
@@ -51,9 +51,10 @@ describe RosegoldDragon::Brain::MoveGuard do
     invented = RosegoldDragon::Brain::MoveGuard.validate(50.0, 65.0, 50.0, snap, "explore {\"distance\": 32}")
     invented.allowed.should be_false
 
+    # lava_pool at y=35 is 30 blocks below bot at y=65, but it is a known
+    # memory waypoint so the move should be allowed.
     lava = RosegoldDragon::Brain::MoveGuard.validate(-38.0, 35.0, -41.0, snap, "explore {\"distance\": 32}")
-    lava.allowed.should be_false
-    lava.reason.not_nil!.should contain("24")
+    lava.allowed.should be_true
   end
 
   it "allows vertical distance over 24 when recommended step explicitly names that target" do

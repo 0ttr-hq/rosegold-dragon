@@ -47,22 +47,25 @@ module RosegoldDragon
         named_by_rec = !rec_coords.nil? &&
                        dist3(x, y, z, rec_coords[0], rec_coords[1], rec_coords[2]) <= MAX_ANCHOR_DIST
 
-        dy = (y - snapshot.pos.y).abs
-        if !named_by_rec && dy > MAX_VERTICAL_DIST
-          return Result.new(false, "vertical distance #{dy.round(1)} exceeds 24 blocks and target is not named by recommended step")
-        end
-
         return Result.new(true) if named_by_rec
 
         dim = snapshot.dimension.lchop("minecraft:")
+        named_by_waypoint = false
         if mem = snapshot.memory
           mem.waypoints.each do |wp|
             next unless wp.dimension == dim
             if dist3(x, y, z, wp.x.to_f64, wp.y.to_f64, wp.z.to_f64) <= MAX_ANCHOR_DIST ||
                dist3(x, y, z, wp.x + 0.5, wp.y.to_f64, wp.z + 0.5) <= MAX_ANCHOR_DIST
-              return Result.new(true)
+              named_by_waypoint = true
+              break
             end
           end
+        end
+        return Result.new(true) if named_by_waypoint
+
+        dy = (y - snapshot.pos.y).abs
+        if dy > MAX_VERTICAL_DIST
+          return Result.new(false, "vertical distance #{dy.round(1)} exceeds 24 blocks and target is not named by recommended step or memory waypoint")
         end
 
         snapshot.nearby_blocks.each do |b|
