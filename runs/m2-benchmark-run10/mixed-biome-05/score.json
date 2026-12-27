@@ -1,0 +1,31 @@
+{
+  "passed": false,
+  "milestone": "M2",
+  "checks": {
+    "connected": true,
+    "all_snapshots_within_budget": true,
+    "reached_s6_blaze_rods": false,
+    "alive_at_end": true
+  },
+  "metrics": {
+    "events_total": 54,
+    "turns": 17,
+    "llm_calls": 17,
+    "tool_calls": 17,
+    "errors": 0,
+    "deaths": 0,
+    "max_snapshot_tokens": 646,
+    "avg_llm_latency_ms": 3447.06,
+    "prompt_tokens_total": 27223,
+    "completion_tokens_total": 812,
+    "highest_stage": "S2",
+    "stage_first_ticks": {
+      "S0": 38,
+      "S1": 3706,
+      "S2": 9779
+    },
+    "max_blaze_rods": 0,
+    "ladder_followed": 16,
+    "ladder_total": 17
+  }
+}
