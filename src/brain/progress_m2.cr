@@ -85,6 +85,7 @@ module RosegoldDragon
         property lava_search_turns : Int32
         property bot_y : Int32
         property consecutive_gather_out_of_reach : Int32
+        property last_lava_search_blocked : Bool
 
         def initialize(
           @nearby_crafting_table : Bool = false,
@@ -122,6 +123,7 @@ module RosegoldDragon
           @lava_search_turns : Int32 = 0,
           @bot_y : Int32 = 64,
           @consecutive_gather_out_of_reach : Int32 = 0,
+          @last_lava_search_blocked : Bool = false,
         )
         end
       end
@@ -159,6 +161,14 @@ module RosegoldDragon
           world.water?(head) ||
           Nav::Hazards.lethal?(world.block_name(pos)) ||
           Nav::Hazards.lethal?(world.block_name(head))
+      end
+
+      def self.trapped_underground?(dim : String, bot_y : Int32, stage : Stage, recommended : String) : Bool
+        return false unless dim.lchop("minecraft:") == "overworld"
+        return false unless bot_y < 40
+        recommended.starts_with?("gather_blocks {\"name\": \"log\"") ||
+          recommended.starts_with?("collect_fluid {\"fluid\": \"water\"") ||
+          recommended.starts_with?("wait_or_unstuck ")
       end
 
       def self.evaluate(
@@ -299,7 +309,7 @@ module RosegoldDragon
         has_pickaxe = has_stone_or_better_pick || inv_count(inventory, "wooden_pickaxe") > 0
         iron_deficit = Math.max(0, iron_needed_for_kit - iron_ingots)
 
-        recommended, fallback = apply_survival_priority(
+        recommended, fallback, urgent_survival = apply_survival_priority(
           stage: stage,
           stage_rec: stage_rec,
           stage_fb: stage_fb,
@@ -316,7 +326,10 @@ module RosegoldDragon
           iron_deficit: iron_deficit,
           cobble: cobble,
           cur_dir: cur_dir,
+          exp_dir: exp_dir,
           exp_step: exp_step,
+          water_bucket: water_bucket,
+          empty_buckets: empty_buckets,
         )
 
         if flags.consecutive_gather_out_of_reach >= 2 && recommended.starts_with?("gather_blocks ")
@@ -340,7 +353,14 @@ module RosegoldDragon
             next_dir: next_dir,
             lava_search_turns: flags.lava_search_turns,
             memory: memory,
+            lava_search_blocked: flags.last_lava_search_blocked,
           )
+        end
+
+        if !urgent_survival && trapped_underground?(dim, flags.bot_y, stage, recommended)
+          next_explore_dir = CARDINALS[((CARDINALS.index(exp_dir) || 0) + 1) % 4]
+          recommended = "explore {\"distance\": 32, \"direction\": \"#{exp_dir}\"}"
+          fallback = "explore {\"distance\": 32, \"direction\": \"#{next_explore_dir}\"}"
         end
 
         progress = build_progress(
@@ -393,7 +413,13 @@ module RosegoldDragon
         exp_dir : String,
         is_night : Bool,
         in_shelter : Bool = false,
+        lava_search_blocked : Bool = false,
       ) : {String, String}
+        if lava_search_blocked
+          next_dir = CARDINALS[((CARDINALS.index(exp_dir) || 0) + 1) % 4]
+          return {"explore {\"distance\": 64, \"direction\": \"#{exp_dir}\"}", "explore {\"distance\": 64, \"direction\": \"#{next_dir}\"}"}
+        end
+
         if is_night || ((lava_search_turns + 1) % 3 == 0)
           fb = if is_night
                  in_shelter ? "wait_or_unstuck {\"ticks\": 200}" : "build_shelter {}"
@@ -427,7 +453,7 @@ module RosegoldDragon
                end
           {"build_portal {\"method\": \"auto\"}", fb}
         else
-          s3_lava_search_step(flags.lava_search_turns, exp_dir, is_night, flags.in_shelter)
+          s3_lava_search_step(flags.lava_search_turns, exp_dir, is_night, flags.in_shelter, flags.last_lava_search_blocked)
         end
       end
 
@@ -447,6 +473,7 @@ module RosegoldDragon
         next_dir : String,
         lava_search_turns : Int32 = 0,
         memory : Memory? = nil,
+        lava_search_blocked : Bool = false,
       ) : {String, String}
         if in_nether
           return {"nether_travel {\"direction\": \"#{next_dir}\", \"distance\": 64, \"mode\": \"tunnel\"}", stage_fb}
@@ -461,15 +488,15 @@ module RosegoldDragon
             memory.delete("lava_pool")
           end
           if is_night
-            return s3_lava_search_step(lava_search_turns, next_explore_dir, true, in_shelter)
+            return s3_lava_search_step(lava_search_turns, next_explore_dir, true, in_shelter, lava_search_blocked)
           elsif recommended.starts_with?("collect_fluid ")
             return {"explore {\"distance\": 64, \"direction\": \"#{next_explore_dir}\"}", stage_fb}
           elsif recommended.starts_with?("explore ")
-            return {"mine_ore {\"ore\": \"lava_search\", \"count\": 1}", "explore {\"distance\": 64, \"direction\": \"#{next_explore_dir}\"}"}
+            return lava_search_blocked ? {"explore {\"distance\": 64, \"direction\": \"#{next_explore_dir}\"}", stage_fb} : {"mine_ore {\"ore\": \"lava_search\", \"count\": 1}", "explore {\"distance\": 64, \"direction\": \"#{next_explore_dir}\"}"}
           elsif recommended.starts_with?("mine_ore ")
             return {"explore {\"distance\": 64, \"direction\": \"#{next_explore_dir}\"}", "mine_ore {\"ore\": \"lava_search\", \"count\": 1}"}
           else
-            return s3_lava_search_step(lava_search_turns, next_explore_dir, false, in_shelter)
+            return s3_lava_search_step(lava_search_turns, next_explore_dir, false, in_shelter, lava_search_blocked)
           end
         end
 
@@ -512,8 +539,11 @@ module RosegoldDragon
         iron_deficit : Int32,
         cobble : Int32,
         cur_dir : String,
+        exp_dir : String,
         exp_step : String,
-      ) : {String, String}
+        water_bucket : Int32,
+        empty_buckets : Int32,
+      ) : {String, String, Bool}
         threat_close = !flags.nearest_threat_dist.nil? && flags.nearest_threat_dist.not_nil! <= 6.0
         already_in_cover = flags.in_shelter || flags.last_tool == "retreat"
         is_night = night_overworld?(dim, flags.time_of_day)
@@ -544,6 +574,10 @@ module RosegoldDragon
             raw_iron: raw_iron,
             iron_deficit: iron_deficit,
             cobble: cobble,
+            flags: flags,
+            water_bucket: water_bucket,
+            empty_buckets: empty_buckets,
+            exp_dir: exp_dir,
           )
         elsif flags.death_cause_drowning || flags.death_waypoint_hazardous
           memory.delete("death")
@@ -583,7 +617,7 @@ module RosegoldDragon
           end
         end
 
-        {rec, fb}
+        {rec, fb, urgent_survival}
       end
 
       private def self.night_recommendation(
@@ -596,11 +630,25 @@ module RosegoldDragon
         raw_iron : Int32,
         iron_deficit : Int32,
         cobble : Int32,
+        flags : Flags = Flags.new,
+        water_bucket : Int32 = 0,
+        empty_buckets : Int32 = 0,
+        exp_dir : String = "east",
       ) : {String, String}
         if stage == Stage::S1Iron && raw_iron < iron_deficit && has_stone_or_better_pick
           {"mine_ore {\"ore\": \"iron\", \"count\": #{iron_deficit - raw_iron}}", "build_shelter {}"}
         elsif stage_rec.starts_with?("mine_ore {\"ore\": \"coal\"") && has_pickaxe
           {stage_rec, in_shelter ? "wait_or_unstuck {\"ticks\": 200}" : "build_shelter {}"}
+        elsif stage == Stage::S3Portal &&
+              stage_rec.starts_with?("collect_fluid {\"fluid\": \"water\"") &&
+              flags.nearby_water &&
+              flags.bot_y <= 65 &&
+              water_bucket == 0 &&
+              empty_buckets > 0
+          # Do not override coastal water collection into futile coastal lava_search.
+          {stage_rec, in_shelter ? "wait_or_unstuck {\"ticks\": 200}" : "build_shelter {}"}
+        elsif stage == Stage::S3Portal && flags.last_lava_search_blocked
+          {"explore {\"distance\": 32, \"direction\": \"#{exp_dir}\"}", in_shelter ? "wait_or_unstuck {\"ticks\": 200}" : "build_shelter {}"}
         elsif stage == Stage::S3Portal && has_stone_or_better_pick
           # At night during portal stage, dig for lava underground instead of waiting.
           {"mine_ore {\"ore\": \"lava_search\", \"count\": 1}", in_shelter ? "wait_or_unstuck {\"ticks\": 200}" : "build_shelter {}"}

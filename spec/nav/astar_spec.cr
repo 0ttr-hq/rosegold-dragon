@@ -310,4 +310,15 @@ describe RosegoldDragon::Nav::AStar do
     steps.any? { |s| s.move == RosegoldDragon::Nav::MoveKind::DigThrough }.should be_true
     steps.last.pos.y.should eq(64)
   end
+
+  it "caps step_max_duration to remaining deadline or returns zero when expired" do
+    RosegoldDragon::Nav::Executor.step_max_duration(nil, 8.seconds).should eq(8.seconds)
+    RosegoldDragon::Nav::Executor.step_max_duration(Time.instant + 30.seconds, 8.seconds).should eq(8.seconds)
+
+    short = RosegoldDragon::Nav::Executor.step_max_duration(Time.instant + 2.seconds, 8.seconds)
+    short.should be > 1.second
+    short.should be <= 2.seconds
+
+    RosegoldDragon::Nav::Executor.step_max_duration(Time.instant - 1.second, 8.seconds).should eq(Time::Span.zero)
+  end
 end

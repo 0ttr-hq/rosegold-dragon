@@ -176,6 +176,22 @@ module RosegoldDragon
         :no_bucket
       end
 
+      def self.extract_failed_source_pos(details : Hash(String, JSON::Any)) : Nav::BlockPos?
+        pos_any = details["target"]? || details["pos"]?
+        return nil unless pos_any
+        h = pos_any.as_h?
+        return nil unless h
+        x = h["x"]?.try(&.as_i?)
+        y = h["y"]?.try(&.as_i?)
+        z = h["z"]?.try(&.as_i?)
+        return nil unless x && y && z
+        Nav::BlockPos.new(x, y, z)
+      end
+
+      def self.cast_repairable_failure?(reason : String) : Bool
+        reason == "cast_made_cobblestone" || reason == "cast_made_stone"
+      end
+
       def self.find_cast_site(
         world : Nav::WorldView,
         lava_pos : Nav::BlockPos,
@@ -265,7 +281,7 @@ module RosegoldDragon
           method : String = "auto",
           memory : Brain::Memory? = nil,
           trace : Telemetry::Trace? = nil,
-          max_time_s : Int32 = 240,
+          max_time_s : Int32 = 180,
         ) : ToolExecution
           deadline = Time.instant + max_time_s.seconds
           Safety.check_and_react(bot, trace)
@@ -421,25 +437,52 @@ module RosegoldDragon
             place_solid_at(bot, step.pos)
           end
 
-          # 2. Build/cast each frame cell with per-cell confirmation and up to 3 retries.
+          # 2. Build/cast each frame cell with per-cell confirmation, persistent
+          # lava-source blacklist, and in-place cobble/stone repair retry.
           frame_done = portal_plan.frame_cells.count do |cell|
             bot.block_at(Rosegold::Vec3i.new(cell.x, cell.y, cell.z)).try(&.name.lchop("minecraft:")) == "obsidian"
           end
+          failed_lava_sources = Set(Nav::BlockPos).new
 
           portal_plan.steps.each do |step|
             next unless step.kind == StepKind::PlaceFrame
-            break if !bot.connected? || bot.dead? || Time.instant >= deadline
+            if !bot.connected? || bot.dead? || Time.instant >= deadline
+              abort_reason = Time.instant >= deadline ? "timeout" : "disconnected"
+              summary = "cells_done=#{frame_done}/10, failed_cell=#{step.pos}, reason=#{abort_reason}"
+              return ToolExecution.new(false, summary, {
+                "method"      => JSON::Any.new(chosen.to_s),
+                "cells_done"  => JSON::Any.new(frame_done.to_i64),
+                "failed_cell" => JSON::Any.new(step.pos.to_s),
+                "reason"      => JSON::Any.new(abort_reason),
+              })
+            end
             Safety.check_and_react(bot, trace)
 
             cell_ok = false
             last_reason = "unknown"
-            3.times do
+            attempts_left = 3
+            repaired_in_place = false
+            while attempts_left > 0
               break if !bot.connected? || bot.dead? || Time.instant >= deadline
+              attempts_left -= 1
               if chosen == :mine && bot.inventory.count("obsidian") > 0
                 cell_ok = place_block_named(bot, step.pos, "obsidian")
                 last_reason = "place_obsidian_failed" unless cell_ok
               else
-                cell_ok, last_reason = cast_frame_cell(bot, step, facing, memory, trace, deadline)
+                cell_ok, last_reason = cast_frame_cell(bot, step, facing, memory, trace, deadline, failed_lava_sources)
+                if !cell_ok && cast_repairable_failure?(last_reason)
+                  clear_block_at(bot, step.pos)
+                  if wp = step.water_pos
+                    Fluids.pickup(bot, "water", wp, trace: trace) if bot.inventory.count("bucket") > 0
+                  end
+                  if !repaired_in_place
+                    repaired_in_place = true
+                    attempts_left = Math.max(attempts_left, 1)
+                    next
+                  else
+                    break
+                  end
+                end
               end
               break if cell_ok
             end
@@ -447,6 +490,10 @@ module RosegoldDragon
             if cell_ok
               frame_done += 1
             else
+              if last_reason.starts_with?("lava_collect_failed:")
+                sub_reason = last_reason.lchop("lava_collect_failed:")
+                memory.try(&.delete("lava_pool")) if STALE_LAVA_REASONS.includes?(sub_reason)
+              end
               summary = "cells_done=#{frame_done}/10, failed_cell=#{step.pos}, reason=#{last_reason}"
               return ToolExecution.new(false, summary, {
                 "method"      => JSON::Any.new(chosen.to_s),
@@ -555,10 +602,8 @@ module RosegoldDragon
             # Step out and try again after 200 ticks without a dimension change.
             if attempt == 0 && bot.connected?
               out_pos = Rosegold::Vec3d.new(target_pos.x + 2.5, target_pos.y.to_f64, target_pos.z + 0.5)
-              begin
-                bot.move_to(out_pos, stuck_timeout_ticks: 20)
-              rescue Rosegold::Physics::MovementStuck
-                bot.wait_ticks(5)
+              unless Nav::Executor.bounded_move_to(bot, out_pos, stuck_timeout_ticks: 20, max_duration: 4.seconds)
+                bot.wait_ticks(5) if bot.connected?
               end
             end
           end
@@ -594,12 +639,7 @@ module RosegoldDragon
               next if Nav::Hazards.hazard?(floor) || Nav::Hazards.hazard?(feet) || Nav::Hazards.hazard?(head)
               next if Nav::WorldView.non_solid_block?(floor)
               next unless Nav::WorldView.non_solid_block?(feet) && Nav::WorldView.non_solid_block?(head)
-              begin
-                bot.move_to(cand.centered_floor, stuck_timeout_ticks: 20)
-                break
-              rescue Rosegold::Physics::MovementStuck
-                next
-              end
+              break if Nav::Executor.bounded_move_to(bot, cand.centered_floor, stuck_timeout_ticks: 20, max_duration: 4.seconds)
             end
           end
 
@@ -623,6 +663,7 @@ module RosegoldDragon
           memory : Brain::Memory?,
           trace : Telemetry::Trace?,
           deadline : Time::Instant,
+          failed_lava_sources : Set(Nav::BlockPos) = Set(Nav::BlockPos).new,
         ) : {Bool, String}
           return {false, "timeout"} if Time.instant >= deadline
 
@@ -648,22 +689,28 @@ module RosegoldDragon
               return {false, "water_dump_failed"}
             end
             return {false, "timeout"} if Time.instant >= deadline
-            lava_budget_s = (deadline - Time.instant).total_seconds.to_i32.clamp(10, 120)
-            lava_exec = Fluids.collect(bot, "lava", trace: trace, memory: memory, max_radius: 48, max_time_s: lava_budget_s)
+            lava_budget_s = (deadline - Time.instant).total_seconds.to_i32.clamp(10, 60)
+            lava_exec = Fluids.collect(bot, "lava", trace: trace, memory: memory, max_radius: 48, max_time_s: lava_budget_s, exclude: failed_lava_sources)
             unless lava_exec.ok
               reason = lava_exec.details["reason"]?.try(&.as_s?) || "unknown"
-              # Clear stale lava_pool waypoint when collection fails so the
-              # planner searches for lava in a new direction next turn.
-              memory.try(&.delete("lava_pool")) if STALE_LAVA_REASONS.includes?(reason)
+              if failed_pos = extract_failed_source_pos(lava_exec.details)
+                failed_lava_sources.add(failed_pos)
+              elsif STALE_LAVA_REASONS.includes?(reason)
+                memory.try(&.delete("lava_pool"))
+              end
               return {false, "lava_collect_failed:#{reason}"}
             end
           when :collect_lava
             return {false, "timeout"} if Time.instant >= deadline
-            lava_budget_s = (deadline - Time.instant).total_seconds.to_i32.clamp(10, 120)
-            lava_exec = Fluids.collect(bot, "lava", trace: trace, memory: memory, max_radius: 48, max_time_s: lava_budget_s)
+            lava_budget_s = (deadline - Time.instant).total_seconds.to_i32.clamp(10, 60)
+            lava_exec = Fluids.collect(bot, "lava", trace: trace, memory: memory, max_radius: 48, max_time_s: lava_budget_s, exclude: failed_lava_sources)
             unless lava_exec.ok
               reason = lava_exec.details["reason"]?.try(&.as_s?) || "unknown"
-              memory.try(&.delete("lava_pool")) if STALE_LAVA_REASONS.includes?(reason)
+              if failed_pos = extract_failed_source_pos(lava_exec.details)
+                failed_lava_sources.add(failed_pos)
+              elsif STALE_LAVA_REASONS.includes?(reason)
+                memory.try(&.delete("lava_pool"))
+              end
               return {false, "lava_collect_failed:#{reason}"}
             end
           when :ready

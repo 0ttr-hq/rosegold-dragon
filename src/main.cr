@@ -95,6 +95,7 @@ module RosegoldDragon
       @lava_search_turns = 0
       @consecutive_gather_out_of_reach = 0
       @lava_build_failures = 0
+      @last_lava_search_blocked = false
       @on_fire = false
     end
 
@@ -327,6 +328,7 @@ module RosegoldDragon
                 end
               else
                 @lava_search_turns = 0
+                @last_lava_search_blocked = false
               end
 
               progress_json = em.progress.to_json
@@ -586,6 +588,7 @@ module RosegoldDragon
         lava_search_turns: @lava_search_turns,
         bot_y: bot.location.block.y,
         consecutive_gather_out_of_reach: @consecutive_gather_out_of_reach,
+        last_lava_search_blocked: @last_lava_search_blocked,
       )
 
       Brain::ProgressM2.evaluate(inv, bot.world.name, @memory, flags)
@@ -793,10 +796,13 @@ module RosegoldDragon
               10.times do
                 break unless bot.connected? && !bot.dead?
                 if item_ent = bot.nearest_entity(max_distance: 5.0) { |e| e.type == "item" }
-                  begin
-                    bot.move_to(item_ent.position.with_y(bot.location.y), stuck_timeout_ticks: 15)
-                  rescue Rosegold::Physics::MovementStuck
-                    bot.wait_tick
+                  unless Nav::Executor.bounded_move_to(
+                           bot,
+                           item_ent.position.with_y(bot.location.y),
+                           stuck_timeout_ticks: 15,
+                           max_duration: 3.seconds,
+                         )
+                    bot.wait_tick if bot.connected?
                   end
                 else
                   bot.wait_tick
@@ -868,6 +874,7 @@ module RosegoldDragon
         distance = call.args["distance"]?.try(&.as_i) || 24
         direction = call.args["direction"]?.try(&.as_s) || "random"
         @last_hunt_failed = false
+        @last_lava_search_blocked = false
         is_night = Brain::ProgressM2.night_overworld?(
           bot.world.name,
           Brain::SnapshotBuilder.compute_time_of_day(bot.world.name, bot.world.time_of_day, @tick_counter),
@@ -883,7 +890,12 @@ module RosegoldDragon
           bot.world.name,
           Brain::SnapshotBuilder.compute_time_of_day(bot.world.name, bot.world.time_of_day, @tick_counter),
         )
-        Skills::Mining.mine_ore(bot, ore, count, trace: @trace, memory: @memory, seal_entrance: is_m2, stay_underground: is_night || ore == "lava_search")
+        exec = Skills::Mining.mine_ore(bot, ore, count, trace: @trace, memory: @memory, seal_entrance: is_m2, stay_underground: is_night)
+        if ore.lchop("minecraft:").downcase == "lava_search"
+          @last_lava_search_blocked = exec.details["blocked_abort"]?.try(&.as_bool?) == true ||
+                                     exec.details["reason"]?.try(&.as_s?) == "blocked_by_water_or_terrain"
+        end
+        exec
       when "collect_fluid"
         fluid = call.args["fluid"].as_s
         Skills::Fluids.collect(bot, fluid, trace: @trace, memory: @memory)
@@ -989,16 +1001,12 @@ module RosegoldDragon
       end
 
       unless ok || world.water?(goal_block.plus(0, 1, 0))
-        begin
-          bot.move_to(target, stuck_timeout_ticks: 40)
-          ok = true
-        rescue Rosegold::Physics::MovementStuck
+        ok = Nav::Executor.bounded_move_to(bot, target, stuck_timeout_ticks: 40, max_duration: 8.seconds)
+        unless ok
           nudge_unstuck(bot)
           recovered = true
-          begin
-            bot.move_to(target, stuck_timeout_ticks: 40)
-            ok = true
-          rescue Rosegold::Physics::MovementStuck
+          ok = Nav::Executor.bounded_move_to(bot, target, stuck_timeout_ticks: 40, max_duration: 8.seconds)
+          unless ok
             end_check = bot.location
             horiz_dist = Math.hypot(end_check.x - x, end_check.z - z)
             ok = horiz_dist <= 2.5
@@ -1043,15 +1051,17 @@ module RosegoldDragon
                                {leg.direction, leg.dx, leg.dz}
                              end
 
-      tx = start_pos.block.x + dx * distance
-      tz = start_pos.block.z + dz * distance
-      ty = find_surface_y(bot, tx, start_pos.block.y, tz)
-      water_blocked = bot.block_at(Rosegold::Vec3i.new(tx, ty - 1, tz)).try { |b| Nav::WorldView.water_block?(b.name) } || false
-      nav_radius = Math.max(48, distance + 16)
+      in_overworld = bot.world.name.lchop("minecraft:") == "overworld"
+      ascending_from_underground = in_overworld && start_pos.block.y < 45
 
-      exec = execute_move_to(bot, tx + 0.5, ty.to_f64, tz + 0.5, max_radius: nav_radius)
-      if daytime && !exec.ok && (bot.location - start_pos).length < 1.0
-        # Retry with full dig/pillar/bridge and larger node budget to leave a sealed spot.
+      if ascending_from_underground
+        ascend_dist = Math.min(distance, 20)
+        tx = start_pos.block.x + dx * ascend_dist
+        tz = start_pos.block.z + dz * ascend_dist
+        ty = Math.min(64, start_pos.block.y + 18)
+        nav_radius = Math.max(48, ascend_dist + 16)
+        water_blocked = false
+
         exec = execute_move_to(
           bot,
           tx + 0.5,
@@ -1060,25 +1070,68 @@ module RosegoldDragon
           allow_dig: true,
           allow_bridge: true,
           allow_pillar: true,
-          max_nodes: 12000,
+          max_nodes: 8000,
           max_radius: nav_radius,
           goal_tolerance: 2,
         )
-        if !exec.ok && (bot.location - start_pos).length < 1.0
+        if bot.connected? && !bot.dead? && bot.location.block.y <= start_pos.block.y + 2
           profile = Nav::Hazards.profile(bot.world.name)
-          if Skills::Gather.escape_sealed_upward(bot, @trace, profile)
+          if Skills::Gather.escape_sealed_upward(bot, @trace, profile) &&
+             bot.connected? && !bot.dead? && bot.location.block.y < 60
+            cur_b = bot.location.block
+            next_ty = Math.min(64, cur_b.y + 18)
             exec = execute_move_to(
               bot,
-              tx + 0.5,
-              ty.to_f64,
-              tz + 0.5,
+              cur_b.x + dx * 16 + 0.5,
+              next_ty.to_f64,
+              cur_b.z + dz * 16 + 0.5,
               allow_dig: true,
               allow_bridge: true,
               allow_pillar: true,
-              max_nodes: 12000,
+              max_nodes: 8000,
               max_radius: nav_radius,
               goal_tolerance: 2,
             )
+          end
+        end
+      else
+        tx = start_pos.block.x + dx * distance
+        tz = start_pos.block.z + dz * distance
+        ty = find_surface_y(bot, tx, start_pos.block.y, tz)
+        water_blocked = bot.block_at(Rosegold::Vec3i.new(tx, ty - 1, tz)).try { |b| Nav::WorldView.water_block?(b.name) } || false
+        nav_radius = Math.max(48, distance + 16)
+
+        exec = execute_move_to(bot, tx + 0.5, ty.to_f64, tz + 0.5, max_radius: nav_radius)
+        if daytime && !exec.ok && (bot.location - start_pos).length < 1.0
+          # Retry with full dig/pillar/bridge and larger node budget to leave a sealed spot.
+          exec = execute_move_to(
+            bot,
+            tx + 0.5,
+            ty.to_f64,
+            tz + 0.5,
+            allow_dig: true,
+            allow_bridge: true,
+            allow_pillar: true,
+            max_nodes: 12000,
+            max_radius: nav_radius,
+            goal_tolerance: 2,
+          )
+          if !exec.ok && (bot.location - start_pos).length < 1.0
+            profile = Nav::Hazards.profile(bot.world.name)
+            if Skills::Gather.escape_sealed_upward(bot, @trace, profile)
+              exec = execute_move_to(
+                bot,
+                tx + 0.5,
+                ty.to_f64,
+                tz + 0.5,
+                allow_dig: true,
+                allow_bridge: true,
+                allow_pillar: true,
+                max_nodes: 12000,
+                max_radius: nav_radius,
+                goal_tolerance: 2,
+              )
+            end
           end
         end
       end
@@ -1087,7 +1140,12 @@ module RosegoldDragon
       moved_raw = (end_pos - start_pos).length
       @in_shelter = false if moved_raw > 3.0
       moved = moved_raw.round(2)
-      ok = exec.ok || moved >= Math.min(distance.to_f64 * 0.4, 6.0)
+      y_gained = end_pos.block.y - start_pos.block.y
+      ok = if ascending_from_underground
+             exec.ok || y_gained >= 4 || moved_raw >= 6.0
+           else
+             exec.ok || moved_raw >= Math.min(distance.to_f64 * 0.4, 6.0)
+           end
 
       if water_blocked || !ok
         @explore_step = Brain::ExploreSpiral.next_leg_start(used_step)
@@ -1105,7 +1163,12 @@ module RosegoldDragon
 
     private def find_surface_y(bot : Rosegold::Bot, x : Int32, approx_y : Int32, z : Int32) : Int32
       world = Nav::RosegoldWorldView.new(bot)
-      high = Math.min(world.max_y - 2, approx_y + 16)
+      scan_top = if bot.world.name.lchop("minecraft:") == "overworld" && approx_y < 45
+                   Math.max(approx_y + 16, 100)
+                 else
+                   approx_y + 16
+                 end
+      high = Math.min(world.max_y - 2, scan_top)
       low = Math.max(world.min_y + 1, approx_y - 16)
 
       high.downto(low) do |y|
@@ -1134,9 +1197,9 @@ module RosegoldDragon
       yaw_rad = (bot.yaw.to_f64 + 90.0) * Math::PI / 180.0
       side = Rosegold::Vec3d.new(loc.x - Math.sin(yaw_rad) * 1.5, loc.y, loc.z + Math.cos(yaw_rad) * 1.5)
       begin
-        bot.move_to(side, stuck_timeout_ticks: 15)
-      rescue Rosegold::Physics::MovementStuck
-        bot.wait_ticks(4) if bot.connected?
+        unless Nav::Executor.bounded_move_to(bot, side, stuck_timeout_ticks: 15, max_duration: 3.seconds)
+          bot.wait_ticks(4) if bot.connected?
+        end
       ensure
         bot.stop_jump if bot.connected?
       end

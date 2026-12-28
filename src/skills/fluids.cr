@@ -35,7 +35,18 @@ module RosegoldDragon
       end
 
       def self.default_max_time_s(fluid : String) : Int32
-        fluid.lchop("minecraft:").downcase == "lava" ? 240 : 60
+        fluid.lchop("minecraft:").downcase == "water" ? 45 : 60
+      end
+
+      def self.filter_excluded_sources(
+        candidates : Array(SourceCandidate),
+        exclude : Set(Nav::BlockPos)?,
+        exclude_radius : Int32 = 2,
+      ) : Array(SourceCandidate)
+        return candidates if exclude.nil? || exclude.empty?
+        candidates.reject do |cand|
+          exclude.any? { |ex| cand.pos.manhattan(ex) <= exclude_radius }
+        end
       end
 
       def self.air_block?(name : String?) : Bool
@@ -159,7 +170,13 @@ module RosegoldDragon
       end
 
       {% if @top_level.has_constant?("Rosegold") %}
-        def self.find_source_blocks(bot, fluid : String, radius : Int32 = 48, limit : Int32 = 32) : Array(Rosegold::Vec3i)
+        def self.find_source_blocks(
+          bot,
+          fluid : String,
+          radius : Int32 = 48,
+          limit : Int32 = 32,
+          exclude : Set(Nav::BlockPos)? = nil,
+        ) : Array(Rosegold::Vec3i)
           clean = fluid.lchop("minecraft:")
           hits = bot.find_blocks(clean, radius: radius, limit: limit)
           Fiber.yield
@@ -172,6 +189,7 @@ module RosegoldDragon
               candidates << SourceCandidate.new(pos, air_block?(above))
             end
           end
+          candidates = filter_excluded_sources(candidates, exclude)
           loc = bot.location
           ordered = order_source_candidates(candidates, loc.x, loc.y, loc.z)
           ordered.map { |cand| Rosegold::Vec3i.new(cand.pos.x, cand.pos.y, cand.pos.z) }
@@ -184,6 +202,7 @@ module RosegoldDragon
           memory : Brain::Memory? = nil,
           max_radius : Int32 = 48,
           max_time_s : Int32? = nil,
+          exclude : Set(Nav::BlockPos)? = nil,
         ) : ToolExecution
           clean = fluid.lchop("minecraft:").downcase
           filled_item = "#{clean}_bucket"
@@ -196,15 +215,20 @@ module RosegoldDragon
             })
           end
 
-          sources = find_source_blocks(bot, clean, radius: max_radius, limit: 32)
+          failed_sources = Set(Nav::BlockPos).new
+          exclude.try { |ex| failed_sources.concat(ex) }
+
+          sources = find_source_blocks(bot, clean, radius: max_radius, limit: 32, exclude: failed_sources)
           wp_timed_out = false
           if sources.empty? && clean == "lava" && memory
             if wp = memory.get("lava_pool")
-              if wp.dimension == bot.world.name.lchop("minecraft:")
+              wp_block = Nav::BlockPos.new(wp.x, wp.y, wp.z)
+              wp_excluded = failed_sources.any? { |ex| wp_block.manhattan(ex) <= 2 }
+              if !wp_excluded && wp.dimension == bot.world.name.lchop("minecraft:")
                 wp_vec = Rosegold::Vec3i.new(wp.x, wp.y, wp.z)
                 wp_status = approach_source(bot, wp_vec, deadline, trace)
                 wp_timed_out = wp_status == :timeout
-                sources = find_source_blocks(bot, clean, radius: 16, limit: 16)
+                sources = find_source_blocks(bot, clean, radius: 16, limit: 16, exclude: failed_sources)
                 loc = bot.location
                 if stale_lava_waypoint?(wp, loc.x, loc.y, loc.z, sources.size, scan_radius: 16)
                   memory.delete("lava_pool")
@@ -235,6 +259,8 @@ module RosegoldDragon
 
           sources.first(3).each do |src|
             break if attempts >= 3 || !bot.connected? || bot.dead? || Time.instant >= deadline
+            src_block = Nav::BlockPos.new(src.x, src.y, src.z)
+            next if failed_sources.any? { |ex| src_block.manhattan(ex) <= 2 }
             target_pos = src
             approach_status = :ok
 
@@ -248,7 +274,7 @@ module RosegoldDragon
             end
 
             # Re-scan for closer sources within 8 blocks after approaching.
-            near_sources = find_source_blocks(bot, clean, radius: 8, limit: 16)
+            near_sources = find_source_blocks(bot, clean, radius: 8, limit: 16, exclude: failed_sources)
             active_src = near_sources.first? || src
             target_pos = active_src
             if clean == "lava" && memory && active_src != src
@@ -260,10 +286,10 @@ module RosegoldDragon
             if stands.empty?
               attempts += 1
               Safety.check_and_react(bot, trace)
-              break unless bot.connected? && !bot.dead?
+              break unless bot.connected? && !bot.dead? && Time.instant < deadline
 
               # Try digging horizontally/vertically toward the source first.
-              if dig_toward_source(bot, active_src, trace) && bot.connected? && !bot.dead?
+              if dig_toward_source(bot, active_src, trace, deadline) && bot.connected? && !bot.dead? && Time.instant < deadline
                 # Re-check stands after clearing some rock.
                 refreshed_stands = stand_positions_around(bot, active_src)
                 unless refreshed_stands.empty?
@@ -279,7 +305,7 @@ module RosegoldDragon
                   )
                   Nav::Executor.navigate_to(bot, goal, trace, walk_opts, deadline: deadline)
                 end
-              else
+              elsif Time.instant < deadline
                 goal = Nav::BlockPos.new(active_src.x, active_src.y, active_src.z)
                 opts = Nav::PathOptions.new(
                   allow_dig: true,
@@ -293,13 +319,14 @@ module RosegoldDragon
                 Nav::Executor.navigate_to(bot, goal, trace, opts, deadline: deadline)
               end
 
-              attempted, cur_inv, cur_blk, ok_result = try_collect_from_source(bot, active_src, clean, filled_item, attempts)
+              attempted, cur_inv, cur_blk, ok_result = try_collect_from_source(bot, active_src, clean, filled_item, attempts, deadline)
               if attempted
                 inv_changed = cur_inv
                 block_changed = cur_blk
               end
               return ok_result if ok_result
 
+              failed_sources.add(Nav::BlockPos.new(active_src.x, active_src.y, active_src.z))
               failure_reason = if attempted
                                  "use_failed"
                                elsif (active_src.centered_3d - bot.eyes).length <= 4.5
@@ -316,7 +343,7 @@ module RosegoldDragon
               break if attempts >= 3 || !bot.connected? || bot.dead? || Time.instant >= deadline
               attempts += 1
               Safety.check_and_react(bot, trace)
-              break unless bot.connected? && !bot.dead?
+              break unless bot.connected? && !bot.dead? && Time.instant < deadline
 
               goal = Nav::BlockPos.new(stand.x, stand.y, stand.z)
               walk_opts = Nav::PathOptions.new(
@@ -342,7 +369,7 @@ module RosegoldDragon
                 nav_ok = Nav::Executor.navigate_to(bot, goal, trace, dig_opts, deadline: deadline)
               end
 
-              attempted, cur_inv, cur_blk, ok_result = try_collect_from_source(bot, active_src, clean, filled_item, attempts)
+              attempted, cur_inv, cur_blk, ok_result = try_collect_from_source(bot, active_src, clean, filled_item, attempts, deadline)
               if attempted
                 inv_changed = cur_inv
                 block_changed = cur_blk
@@ -359,6 +386,8 @@ module RosegoldDragon
                                  "out_of_reach"
                                end
             end
+
+            failed_sources.add(Nav::BlockPos.new(active_src.x, active_src.y, active_src.z))
           end
 
           failure_reason = "timeout" if Time.instant >= deadline
@@ -440,6 +469,7 @@ module RosegoldDragon
             end
 
             return :no_path unless bot.connected? && !bot.dead?
+            return :timeout if Time.instant >= deadline
             dist_after = (src_center - bot.location).length
             return :ok if dist_after <= 6.0
 
@@ -447,11 +477,11 @@ module RosegoldDragon
               stall_legs += 1
               if stall_legs >= 4
                 # Last resort: try to dig directly toward the source.
-                if dig_toward_source(bot, src, trace) && bot.connected? && !bot.dead?
+                if dig_toward_source(bot, src, trace, deadline) && bot.connected? && !bot.dead?
                   dist_after_dig = (src_center - bot.location).length
                   return :ok if dist_after_dig <= 6.0
                 end
-                return :no_path
+                return Time.instant >= deadline ? :timeout : :no_path
               end
             else
               stall_legs = 0
@@ -545,8 +575,15 @@ module RosegoldDragon
         # block before the source itself.  Returns true when at least one block
         # was removed and the source is now reachable.  Complements the
         # vertical-only `dig_shaft_to_expose`.
-        private def self.dig_toward_source(bot, src : Rosegold::Vec3i, trace : Telemetry::Trace?) : Bool
-          return true if dig_shaft_to_expose(bot, src, trace)
+        private def self.dig_toward_source(
+          bot,
+          src : Rosegold::Vec3i,
+          trace : Telemetry::Trace?,
+          deadline : Time::Instant,
+        ) : Bool
+          return false if Time.instant >= deadline
+          return true if dig_shaft_to_expose(bot, src, trace, deadline)
+          return false if Time.instant >= deadline
 
           feet = bot.location.block
           dx = src.x - feet.x
@@ -575,11 +612,12 @@ module RosegoldDragon
           dug = 0
 
           max_steps.times do |i|
-            break unless bot.connected? && !bot.dead?
+            break if !bot.connected? || bot.dead? || Time.instant >= deadline
             bx = feet.x + step_x * (i + 1)
             bz = feet.z + step_z * (i + 1)
 
             [{bx, dig_y + 1, bz}, {bx, dig_y, bz}].each do |(cx, cy, cz)|
+              break if !bot.connected? || bot.dead? || Time.instant >= deadline
               vec = Rosegold::Vec3i.new(cx, cy, cz)
               next if vec == src
               blk = bot.block_at(vec)
@@ -598,7 +636,7 @@ module RosegoldDragon
               begin
                 bot.start_digging
                 (est + 25).times do
-                  break unless bot.connected?
+                  break if !bot.connected? || Time.instant >= deadline
                   bot.wait_tick
                   chk = bot.block_at(vec)
                   break if chk.nil? || Nav::WorldView.non_solid_block?(chk.name)
@@ -609,12 +647,17 @@ module RosegoldDragon
               dug += 1
             end
 
+            break if !bot.connected? || bot.dead? || Time.instant >= deadline
+
             # Step into the newly cleared space.
-            begin
-              bot.move_to(Rosegold::Vec3d.new(bx + 0.5, dig_y.to_f64, bz + 0.5), stuck_timeout_ticks: 25)
-            rescue Rosegold::Physics::MovementStuck
-              break
-            end
+            move_dur = Nav::Executor.step_max_duration(deadline, 6.seconds)
+            break if move_dur <= Time::Span.zero
+            break unless Nav::Executor.bounded_move_to(
+              bot,
+              Rosegold::Vec3d.new(bx + 0.5, dig_y.to_f64, bz + 0.5),
+              stuck_timeout_ticks: 25,
+              max_duration: move_dur,
+            )
           end
 
           dug > 0
@@ -637,7 +680,13 @@ module RosegoldDragon
         # Clear solid blocks obstructing line-of-sight from the bot's eyes to
         # the fluid source block, skipping any block supporting the bot's feet,
         # unbreakable/hazard blocks, or blocks with lava directly above them.
-        private def self.clear_line_of_sight(bot, src : Rosegold::Vec3i, trace : Telemetry::Trace?) : Bool
+        private def self.clear_line_of_sight(
+          bot,
+          src : Rosegold::Vec3i,
+          trace : Telemetry::Trace?,
+          deadline : Time::Instant,
+        ) : Bool
+          return false if Time.instant >= deadline
           world = Nav::RosegoldWorldView.new(bot)
           eyes = bot.eyes
           target = Nav::BlockPos.new(src.x, src.y, src.z)
@@ -648,7 +697,7 @@ module RosegoldDragon
           dug = 0
 
           blockers.each do |bpos|
-            break if dug >= 6 || !bot.connected? || bot.dead?
+            break if dug >= 6 || !bot.connected? || bot.dead? || Time.instant >= deadline
             next if bpos.x == feet.x && bpos.z == feet.z && bpos.y <= feet.y - 1
 
             vec = Rosegold::Vec3i.new(bpos.x, bpos.y, bpos.z)
@@ -671,7 +720,7 @@ module RosegoldDragon
             begin
               bot.start_digging
               (est + 25).times do
-                break unless bot.connected?
+                break if !bot.connected? || Time.instant >= deadline
                 bot.wait_tick
                 chk = bot.block_at(vec)
                 break if chk.nil? || Nav::WorldView.non_solid_block?(chk.name)
@@ -688,7 +737,13 @@ module RosegoldDragon
         # Dig a 1-wide shaft from the bot down towards the lava source, creating
         # a clear line-of-sight.  Returns true when a path was opened, false if
         # it could not finish (timeout, lost tool, etc.).
-        private def self.dig_shaft_to_expose(bot, src : Rosegold::Vec3i, trace : Telemetry::Trace?) : Bool
+        private def self.dig_shaft_to_expose(
+          bot,
+          src : Rosegold::Vec3i,
+          trace : Telemetry::Trace?,
+          deadline : Time::Instant,
+        ) : Bool
+          return false if Time.instant >= deadline
           feet = bot.location.block
           # Only dig straight down when the source is roughly below the bot.
           return false if (src.x - feet.x).abs > 1 || (src.z - feet.z).abs > 1
@@ -696,7 +751,7 @@ module RosegoldDragon
           y = feet.y - 1       # start below current feet
           world = Nav::RosegoldWorldView.new(bot)
           dug = 0
-          while y >= target_y && bot.connected? && !bot.dead? && dug < 12
+          while y >= target_y && bot.connected? && !bot.dead? && dug < 12 && Time.instant < deadline
             pos = Rosegold::Vec3i.new(feet.x, y, feet.z)
 
             # Safety: check the column beneath the block we are about to dig.
@@ -719,7 +774,7 @@ module RosegoldDragon
                 begin
                   bot.start_digging
                   (est + 25).times do
-                    break unless bot.connected?
+                    break if !bot.connected? || Time.instant >= deadline
                     bot.wait_tick
                     chk = bot.block_at(pos)
                     break if chk.nil? || Nav::WorldView.non_solid_block?(chk.name)
@@ -741,17 +796,21 @@ module RosegoldDragon
           clean : String,
           filled_item : String,
           attempts : Int32,
+          deadline : Time::Instant,
         ) : {Bool, Bool, Bool, ToolExecution?}
+          return {false, false, false, nil} if Time.instant >= deadline
           return {false, false, false, nil} unless (src.centered_3d - bot.eyes).length <= 4.5
           return {false, false, false, nil} if bot.inventory.count("bucket") <= 0
 
           # If no line-of-sight, clear blocking blocks along the ray first;
           # only fall back to digging a vertical shaft if LOS is still blocked.
           unless has_line_of_sight?(bot, src)
-            clear_line_of_sight(bot, src, nil)
+            clear_line_of_sight(bot, src, nil, deadline)
+            return {false, false, false, nil} if Time.instant >= deadline
             unless has_line_of_sight?(bot, src)
-              dig_shaft_to_expose(bot, src, nil)
+              dig_shaft_to_expose(bot, src, nil, deadline)
             end
+            return {false, false, false, nil} if Time.instant >= deadline
             # Re-check: still no LOS means we can't collect from here.
             return {false, false, false, nil} unless has_line_of_sight?(bot, src)
           end
@@ -767,7 +826,7 @@ module RosegoldDragon
 
           inv_changed = false
           8.times do
-            break unless bot.connected?
+            break if !bot.connected? || Time.instant >= deadline
             bot.wait_tick
             if bot.inventory.count("bucket") < buckets_before && bot.inventory.count(filled_item) > filled_before
               inv_changed = true

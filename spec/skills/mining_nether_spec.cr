@@ -163,6 +163,15 @@ describe "M2 Mining, Fluids, Nether, Blaze, and Crafting helpers" do
     RosegoldDragon::Skills::Mining.has_required_pickaxe?("lava_search", {"wooden_pickaxe" => 1}).should be_false
   end
 
+  it "detects blocked lava_search cycles at 8 rotations regardless of blocks_dug" do
+    RosegoldDragon::Skills::Mining.lava_search_blocked_cycles_exceeded?(0, 0).should be_false
+    RosegoldDragon::Skills::Mining.lava_search_blocked_cycles_exceeded?(7, 0).should be_false
+    RosegoldDragon::Skills::Mining.lava_search_blocked_cycles_exceeded?(8, 0).should be_true
+    RosegoldDragon::Skills::Mining.lava_search_blocked_cycles_exceeded?(7, 12).should be_false
+    RosegoldDragon::Skills::Mining.lava_search_blocked_cycles_exceeded?(8, 12).should be_true
+    RosegoldDragon::Skills::Mining.lava_search_blocked_cycles_exceeded?(12, 5).should be_true
+  end
+
   it "resolves stick/planks, wood deficits, duplicate stations, mixed planks, and smelt fuel" do
     RosegoldDragon::Skills::Craft.resolve_item_name("sticks", {} of String => Int32).should eq("stick")
     RosegoldDragon::Skills::Craft.resolve_item_name("planks", {"birch_log" => 1}).should eq("birch_planks")

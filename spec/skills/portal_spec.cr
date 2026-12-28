@@ -195,4 +195,39 @@ describe RosegoldDragon::Skills::Portal do
       stands.should_not contain(RosegoldDragon::Nav::BlockPos.new(10, 64, 18))
     end
   end
+
+  describe ".extract_failed_source_pos and .cast_repairable_failure?" do
+    it "extracts failed lava positions from target or pos details" do
+      pos_details = {
+        "pos" => JSON::Any.new({
+          "x" => JSON::Any.new(12_i64),
+          "y" => JSON::Any.new(-40_i64),
+          "z" => JSON::Any.new(7_i64),
+        }),
+      }
+      RosegoldDragon::Skills::Portal.extract_failed_source_pos(pos_details).should eq(
+        RosegoldDragon::Nav::BlockPos.new(12, -40, 7)
+      )
+
+      target_details = {
+        "target" => JSON::Any.new({
+          "x" => JSON::Any.new(-3_i64),
+          "y" => JSON::Any.new(11_i64),
+          "z" => JSON::Any.new(99_i64),
+        }),
+      }
+      RosegoldDragon::Skills::Portal.extract_failed_source_pos(target_details).should eq(
+        RosegoldDragon::Nav::BlockPos.new(-3, 11, 99)
+      )
+
+      RosegoldDragon::Skills::Portal.extract_failed_source_pos({} of String => JSON::Any).should be_nil
+    end
+
+    it "identifies cobblestone and stone cast failures as repairable" do
+      RosegoldDragon::Skills::Portal.cast_repairable_failure?("cast_made_cobblestone").should be_true
+      RosegoldDragon::Skills::Portal.cast_repairable_failure?("cast_made_stone").should be_true
+      RosegoldDragon::Skills::Portal.cast_repairable_failure?("lava_collect_failed:no_path").should be_false
+      RosegoldDragon::Skills::Portal.cast_repairable_failure?("timeout").should be_false
+    end
+  end
 end

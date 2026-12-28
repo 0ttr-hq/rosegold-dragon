@@ -74,16 +74,34 @@ describe RosegoldDragon::Skills::Fluids do
   end
 
   describe ".air_block? and .default_max_time_s" do
-    it "identifies air blocks and sets higher timeout for lava" do
+    it "identifies air blocks and caps default timeouts for water (45s) and lava (60s)" do
       RosegoldDragon::Skills::Fluids.air_block?("air").should be_true
       RosegoldDragon::Skills::Fluids.air_block?("minecraft:cave_air").should be_true
       RosegoldDragon::Skills::Fluids.air_block?("void_air").should be_true
       RosegoldDragon::Skills::Fluids.air_block?("stone").should be_false
       RosegoldDragon::Skills::Fluids.air_block?(nil).should be_false
 
-      RosegoldDragon::Skills::Fluids.default_max_time_s("lava").should eq(240)
-      RosegoldDragon::Skills::Fluids.default_max_time_s("minecraft:lava").should eq(240)
-      RosegoldDragon::Skills::Fluids.default_max_time_s("water").should eq(60)
+      RosegoldDragon::Skills::Fluids.default_max_time_s("lava").should eq(60)
+      RosegoldDragon::Skills::Fluids.default_max_time_s("minecraft:lava").should eq(60)
+      RosegoldDragon::Skills::Fluids.default_max_time_s("water").should eq(45)
+      RosegoldDragon::Skills::Fluids.default_max_time_s("minecraft:water").should eq(45)
+    end
+  end
+
+  describe ".filter_excluded_sources" do
+    it "filters out candidates within Manhattan distance 2 of any excluded position" do
+      c_exact = RosegoldDragon::Skills::Fluids::SourceCandidate.new(RosegoldDragon::Nav::BlockPos.new(10, 20, 30), true)
+      c_dist2 = RosegoldDragon::Skills::Fluids::SourceCandidate.new(RosegoldDragon::Nav::BlockPos.new(11, 20, 31), true)
+      c_dist3 = RosegoldDragon::Skills::Fluids::SourceCandidate.new(RosegoldDragon::Nav::BlockPos.new(12, 20, 31), true)
+      c_far = RosegoldDragon::Skills::Fluids::SourceCandidate.new(RosegoldDragon::Nav::BlockPos.new(20, 20, 30), false)
+      candidates = [c_exact, c_dist2, c_dist3, c_far]
+
+      RosegoldDragon::Skills::Fluids.filter_excluded_sources(candidates, nil).should eq(candidates)
+      RosegoldDragon::Skills::Fluids.filter_excluded_sources(candidates, Set(RosegoldDragon::Nav::BlockPos).new).should eq(candidates)
+
+      excluded = Set{RosegoldDragon::Nav::BlockPos.new(10, 20, 30)}
+      filtered = RosegoldDragon::Skills::Fluids.filter_excluded_sources(candidates, excluded)
+      filtered.map(&.pos).should eq([c_dist3.pos, c_far.pos])
     end
   end
 

@@ -93,6 +93,10 @@ module RosegoldDragon
         Math.max(0, inv_after - inv_before)
       end
 
+      def self.lava_search_blocked_cycles_exceeded?(consecutive_blocked : Int32, blocks_dug : Int32) : Bool
+        consecutive_blocked >= 8
+      end
+
       def self.peek_dig(
         world : Nav::WorldView,
         target : Nav::BlockPos,
@@ -171,8 +175,9 @@ module RosegoldDragon
           entry_vec = bot.location.block
           entry_pos = Nav::BlockPos.new(entry_vec.x, entry_vec.y, entry_vec.z)
           goal_y = target_y(clean_ore, entry_pos.y, dim)
-          budget_s = is_lava_search ? Math.min(max_time_s, 180) : max_time_s
+          budget_s = is_lava_search ? Math.min(max_time_s, 120) : max_time_s
           deadline = Time.instant + budget_s.seconds
+          dig_deadline = (is_lava_search && budget_s > 35) ? (deadline - 25.seconds) : deadline
           world = Nav::RosegoldWorldView.new(bot)
 
           blocks_dug = 0
@@ -184,6 +189,9 @@ module RosegoldDragon
           staircase_steps = 0
           entrance_sealed = false
           last_dry_pos = entry_pos
+          prev_bot_pos = entry_pos
+          consecutive_blocked = 0
+          blocked_abort = false
           flooded = false
 
           if is_lava_search
@@ -199,8 +207,12 @@ module RosegoldDragon
             end
           end
 
-          while bot.connected? && !bot.dead? && Time.instant < deadline
+          while bot.connected? && !bot.dead? && Time.instant < dig_deadline
             if is_lava_search
+              if lava_search_blocked_cycles_exceeded?(consecutive_blocked, blocks_dug)
+                blocked_abort = true
+                break
+              end
               if wp = effective_memory.get("lava_pool")
                 wp_vec = Rosegold::Vec3i.new(wp.x, wp.y, wp.z)
                 break if (wp_vec.centered_3d - bot.location).length <= 10.0
@@ -216,7 +228,12 @@ module RosegoldDragon
             end
 
             feet_now_vec = bot.location.block
-            last_dry_pos = Nav::BlockPos.new(feet_now_vec.x, feet_now_vec.y, feet_now_vec.z)
+            cur_feet = Nav::BlockPos.new(feet_now_vec.x, feet_now_vec.y, feet_now_vec.z)
+            if cur_feet != prev_bot_pos
+              consecutive_blocked = 0
+              prev_bot_pos = cur_feet
+            end
+            last_dry_pos = cur_feet
 
             Safety.check_and_react(bot, trace)
             break unless bot.connected? && !bot.dead?
@@ -239,8 +256,9 @@ module RosegoldDragon
               visible = find_ores(bot, blocks, radius: 24)
               unless visible.empty?
                 target_snap = visible.first
-                if mine_ore_block(bot, world, target_snap.position, target_snap.name, item_key, target_total, trace)
+                if mine_ore_block(bot, world, target_snap.position, target_snap.name, item_key, target_total, trace, deadline: dig_deadline)
                   blocks_dug += 1
+                  consecutive_blocked = 0
                   torches_placed += maybe_place_torch(bot, blocks_dug)
                   if bot_in_water?(bot, world)
                     flooded = true
@@ -269,6 +287,7 @@ module RosegoldDragon
                 cells = [feet.plus(dx, 1, dz), feet.plus(dx, 0, dz), feet.plus(dx, -1, dz)]
                 dug_ok = true
                 cells.each do |c|
+                  break if Time.instant >= dig_deadline
                   next if world.passable?(c)
                   peek = peek_dig(world, c)
                   unless peek.safe
@@ -279,11 +298,13 @@ module RosegoldDragon
                       record_nearby_lava(bot, effective_memory, radius: 24) if is_lava_search
                     end
                     dir_idx += 1
+                    consecutive_blocked += 1 if is_lava_search
                     dug_ok = false
                     break
                   end
                   if mine_single_confirmed(bot, c)
                     blocks_dug += 1
+                    consecutive_blocked = 0
                     torches_placed += maybe_place_torch(bot, blocks_dug)
                     if is_lava_search && blocks_dug % 4 == 0
                       record_nearby_lava(bot, effective_memory, radius: 24)
@@ -299,33 +320,42 @@ module RosegoldDragon
                       break
                     end
                   else
+                    dir_idx += 1
+                    consecutive_blocked += 1 if is_lava_search
                     dug_ok = false
                     break
                   end
                 end
-                break if flooded || (is_lava_search && lava_pool_within_range?(bot, effective_memory, 10.0))
+                break if flooded || Time.instant >= dig_deadline || (is_lava_search && lava_pool_within_range?(bot, effective_memory, 10.0))
                 if dug_ok
                   step_dest = feet.plus(dx, -1, dz)
-                  begin
-                    bot.move_to(Rosegold::Vec3d.new(step_dest.x + 0.5, step_dest.y.to_f64, step_dest.z + 0.5), stuck_timeout_ticks: 25)
+                  move_dur = Nav::Executor.step_max_duration(dig_deadline, 6.seconds)
+                  if move_dur > Time::Span.zero &&
+                     Nav::Executor.bounded_move_to(
+                       bot,
+                       Rosegold::Vec3d.new(step_dest.x + 0.5, step_dest.y.to_f64, step_dest.z + 0.5),
+                       stuck_timeout_ticks: 25,
+                       max_duration: move_dur,
+                     )
                     staircase_steps += 1
+                    consecutive_blocked = 0
                     if bot_in_water?(bot, world)
                       flooded = true
                       recover_from_flood(bot, world, last_dry_pos, trace)
                       break
                     end
                     last_dry_pos = step_dest
+                    prev_bot_pos = step_dest
                     if seal_entrance && !entrance_sealed && staircase_steps == 2
                       Build.seal_staircase_behind(bot, step_dest, dx, dz)
                       entrance_sealed = true
                     end
-                  rescue Rosegold::Physics::MovementStuck
+                  else
                     dir_idx += 1
+                    consecutive_blocked += 1 if is_lava_search
                   end
                 end
                 next
-              else
-                dir_idx += 1
               end
             end
 
@@ -336,6 +366,7 @@ module RosegoldDragon
 
             unless world.solid?(floor) && !Nav::Hazards.hazard?(world.block_name(floor)) && !world.water?(floor)
               dir_idx += 1
+              consecutive_blocked += 1 if is_lava_search
               next
             end
 
@@ -346,6 +377,7 @@ module RosegoldDragon
                 end
               end
               dir_idx += 1
+              consecutive_blocked += 1 if is_lava_search
               next
             end
 
@@ -360,14 +392,17 @@ module RosegoldDragon
                 record_nearby_lava(bot, effective_memory, radius: 24) if is_lava_search
               end
               dir_idx += 1
+              consecutive_blocked += 1 if is_lava_search
               next
             end
 
             dug_step = true
             [next_col, head].each do |c|
+              break if Time.instant >= dig_deadline
               next if world.passable?(c)
               if mine_single_confirmed(bot, c)
                 blocks_dug += 1
+                consecutive_blocked = 0
                 torches_placed += maybe_place_torch(bot, blocks_dug)
                 if is_lava_search && blocks_dug % 4 == 0
                   record_nearby_lava(bot, effective_memory, radius: 24)
@@ -387,19 +422,28 @@ module RosegoldDragon
                 break
               end
             end
-            break if flooded || (is_lava_search && lava_pool_within_range?(bot, effective_memory, 10.0))
+            break if flooded || Time.instant >= dig_deadline || (is_lava_search && lava_pool_within_range?(bot, effective_memory, 10.0))
             break unless dug_step
 
-            begin
-              bot.move_to(Rosegold::Vec3d.new(next_col.x + 0.5, next_col.y.to_f64, next_col.z + 0.5), stuck_timeout_ticks: 25)
+            move_dur = Nav::Executor.step_max_duration(dig_deadline, 6.seconds)
+            if move_dur > Time::Span.zero &&
+               Nav::Executor.bounded_move_to(
+                 bot,
+                 Rosegold::Vec3d.new(next_col.x + 0.5, next_col.y.to_f64, next_col.z + 0.5),
+                 stuck_timeout_ticks: 25,
+                 max_duration: move_dur,
+               )
+              consecutive_blocked = 0
               if bot_in_water?(bot, world)
                 flooded = true
                 recover_from_flood(bot, world, last_dry_pos, trace)
                 break
               end
               last_dry_pos = next_col
-            rescue Rosegold::Physics::MovementStuck
+              prev_bot_pos = next_col
+            else
               dir_idx += 1
+              consecutive_blocked += 1 if is_lava_search
               next
             end
 
@@ -408,9 +452,10 @@ module RosegoldDragon
               # Side check for adjacent ore blocks in the wall.
               side_ores = find_ores(bot, blocks, radius: 5)
               side_ores.each do |snap|
-                break if bot.inventory.count(item_key) >= target_total || Time.instant >= deadline
-                if mine_ore_block(bot, world, snap.position, snap.name, item_key, target_total, trace)
+                break if bot.inventory.count(item_key) >= target_total || Time.instant >= dig_deadline
+                if mine_ore_block(bot, world, snap.position, snap.name, item_key, target_total, trace, deadline: dig_deadline)
                   blocks_dug += 1
+                  consecutive_blocked = 0
                   if bot_in_water?(bot, world)
                     flooded = true
                     recover_from_flood(bot, world, last_dry_pos, trace)
@@ -431,9 +476,9 @@ module RosegoldDragon
                 return lava_search_found_result(wp, blocks_dug, torches_placed, lava_plugged, water_plugged, bot.location.block.y)
               end
               # Staircase couldn't reach lava (probably blocked by water).
-              # Try multi-leg approach as fallback.
-              if bot.connected? && !bot.dead? && !flooded
-                approach_res = Skills::Fluids.approach_source(bot, wp_vec, Time.instant + 120.seconds, trace)
+              # Try multi-leg approach as fallback within the overall deadline.
+              if bot.connected? && !bot.dead? && !flooded && !blocked_abort && Time.instant < deadline
+                approach_res = Skills::Fluids.approach_source(bot, wp_vec, deadline, trace)
                 if approach_res == :ok || (wp_vec.centered_3d - bot.location).length <= 10.0
                   return lava_search_found_result(wp, blocks_dug, torches_placed, lava_plugged, water_plugged, bot.location.block.y)
                 end
@@ -441,9 +486,11 @@ module RosegoldDragon
             end
 
             returned = false
-            if bot.connected? && !bot.dead? && !stay_underground && !flooded
+            if bot.connected? && !bot.dead? && !stay_underground && !flooded && Time.instant < deadline
+              cap = Time.instant + 25.seconds
+              ret_deadline = deadline < cap ? deadline : cap
               opts = Nav::PathOptions.new(allow_dig: true, allow_bridge: false, allow_pillar: true, max_nodes: 2500, goal_tolerance: 2)
-              returned = Nav::Executor.navigate_to(bot, entry_pos, trace, opts)
+              returned = Nav::Executor.navigate_to(bot, entry_pos, trace, opts, deadline: ret_deadline)
             end
 
             died = bot.dead?
@@ -458,16 +505,25 @@ module RosegoldDragon
               "died"              => JSON::Any.new(died),
               "returned_to_entry" => JSON::Any.new(returned),
               "final_y"           => JSON::Any.new(bot.location.block.y.to_i64),
+              "blocked_abort"     => JSON::Any.new(blocked_abort),
             }
-            summary = "Lava search found no lava pool down to y=#{bot.location.block.y} (blocks_dug=#{blocks_dug}, lava_plugged=#{lava_plugged}, water_plugged=#{water_plugged}, returned=#{returned})"
+            if blocked_abort
+              details["reason"] = JSON::Any.new("blocked_by_water_or_terrain")
+            end
+            summary = if blocked_abort
+                        "Lava search aborted (reason=blocked_by_water_or_terrain) at y=#{bot.location.block.y} (blocks_dug=#{blocks_dug}, lava_plugged=#{lava_plugged}, water_plugged=#{water_plugged}, returned=#{returned})"
+                      else
+                        "Lava search found no lava pool down to y=#{bot.location.block.y} (blocks_dug=#{blocks_dug}, lava_plugged=#{lava_plugged}, water_plugged=#{water_plugged}, returned=#{returned})"
+                      end
             return ToolExecution.new(false, summary, details)
           end
 
           # Return toward entry column unless asked to stay underground or flooded.
           returned = false
           if bot.connected? && !bot.dead? && !stay_underground && !flooded
+            ret_deadline = Time.instant + 25.seconds
             opts = Nav::PathOptions.new(allow_dig: true, allow_bridge: false, allow_pillar: true, max_nodes: 2500, goal_tolerance: 2)
-            returned = Nav::Executor.navigate_to(bot, entry_pos, trace, opts)
+            returned = Nav::Executor.navigate_to(bot, entry_pos, trace, opts, deadline: ret_deadline)
           end
 
           inv_after = bot.inventory.count(item_key)
@@ -525,13 +581,14 @@ module RosegoldDragon
           item_key : String,
           target_total : Int32,
           trace : Telemetry::Trace?,
+          deadline : Time::Instant? = nil,
         ) : Bool
           pos = Nav::BlockPos.new(target.x, target.y, target.z)
           return false unless peek_dig(world, pos).safe
 
           if (target.centered_3d - bot.eyes).length > 4.2
             opts = Nav::PathOptions.new(allow_dig: true, allow_bridge: false, allow_pillar: false, max_nodes: 2000, goal_tolerance: 2)
-            Nav::Executor.navigate_to(bot, pos, trace, opts)
+            Nav::Executor.navigate_to(bot, pos, trace, opts, deadline: deadline)
           end
           return false if (target.centered_3d - bot.eyes).length > 4.5
 
@@ -578,10 +635,13 @@ module RosegoldDragon
             break unless bot.connected?
             break if bot.inventory.count(item_key) >= target_total
             if item_ent = bot.nearest_entity(max_distance: 5.0) { |e| e.type == "item" }
-              begin
-                bot.move_to(item_ent.position.with_y(bot.location.y), stuck_timeout_ticks: 15)
-              rescue Rosegold::Physics::MovementStuck
-                bot.wait_tick
+              unless Nav::Executor.bounded_move_to(
+                       bot,
+                       item_ent.position.with_y(bot.location.y),
+                       stuck_timeout_ticks: 15,
+                       max_duration: 3.seconds,
+                     )
+                bot.wait_tick if bot.connected?
               end
             else
               bot.wait_tick
@@ -631,10 +691,16 @@ module RosegoldDragon
           if cur_pos != last_dry_pos
             begin
               bot.start_jump
-              bot.move_to(Rosegold::Vec3d.new(last_dry_pos.x + 0.5, last_dry_pos.y.to_f64, last_dry_pos.z + 0.5), stuck_timeout_ticks: 25)
-            rescue Rosegold::Physics::MovementStuck
-              opts = Nav::PathOptions.new(allow_dig: false, allow_bridge: false, allow_pillar: true, max_nodes: 800, goal_tolerance: 1)
-              Nav::Executor.navigate_to(bot, last_dry_pos, trace, opts)
+              moved_dry = Nav::Executor.bounded_move_to(
+                bot,
+                Rosegold::Vec3d.new(last_dry_pos.x + 0.5, last_dry_pos.y.to_f64, last_dry_pos.z + 0.5),
+                stuck_timeout_ticks: 25,
+                max_duration: 5.seconds,
+              )
+              unless moved_dry
+                opts = Nav::PathOptions.new(allow_dig: false, allow_bridge: false, allow_pillar: true, max_nodes: 800, goal_tolerance: 1)
+                Nav::Executor.navigate_to(bot, last_dry_pos, trace, opts, deadline: Time.instant + 10.seconds)
+              end
             ensure
               bot.stop_jump if bot.connected?
             end

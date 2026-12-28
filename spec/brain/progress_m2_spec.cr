@@ -640,4 +640,94 @@ describe RosegoldDragon::Brain::ProgressM2 do
     res_stag.recommended.should eq("explore {\"distance\": 64, \"direction\": \"south\"}")
     mem_lava.has?("lava_pool").should be_true
   end
+
+  it "detects underground trap states in ProgressM2.trapped_underground?" do
+    stage = RosegoldDragon::Brain::ProgressM2::Stage::S3Portal
+
+    RosegoldDragon::Brain::ProgressM2.trapped_underground?(
+      "overworld", -52, stage, "gather_blocks {\"name\": \"log\", \"count\": 4}"
+    ).should be_true
+    RosegoldDragon::Brain::ProgressM2.trapped_underground?(
+      "minecraft:overworld", -52, stage, "collect_fluid {\"fluid\": \"water\"}"
+    ).should be_true
+    RosegoldDragon::Brain::ProgressM2.trapped_underground?(
+      "overworld", -52, stage, "wait_or_unstuck {\"ticks\": 200}"
+    ).should be_true
+
+    RosegoldDragon::Brain::ProgressM2.trapped_underground?(
+      "overworld", 64, stage, "gather_blocks {\"name\": \"log\", \"count\": 4}"
+    ).should be_false
+    RosegoldDragon::Brain::ProgressM2.trapped_underground?(
+      "the_nether", -52, stage, "gather_blocks {\"name\": \"log\", \"count\": 4}"
+    ).should be_false
+    RosegoldDragon::Brain::ProgressM2.trapped_underground?(
+      "overworld", -52, stage, "mine_ore {\"ore\": \"iron\", \"count\": 3}"
+    ).should be_false
+  end
+
+  it "overrides underground gather_blocks log, collect_fluid water, and wait_or_unstuck to explore" do
+    mem = RosegoldDragon::Brain::Memory.new
+
+    # Underground at y=-52 needing logs in S2 -> explore to ascend instead of failing with no_candidates.
+    no_wood_s2 = base_m2_inv.merge({"iron_ingot" => 7})
+    ug_flags = RosegoldDragon::Brain::ProgressM2::Flags.new(
+      bot_y: -52,
+      explore_direction: "north",
+    )
+    res_log = RosegoldDragon::Brain::ProgressM2.evaluate(no_wood_s2, "minecraft:overworld", mem, ug_flags)
+    res_log.recommended.should eq("explore {\"distance\": 32, \"direction\": \"north\"}")
+    res_log.fallback.should eq("explore {\"distance\": 32, \"direction\": \"east\"}")
+
+    # Underground at y=-52 stuck in night shelter wait_or_unstuck -> explore to ascend.
+    ug_wait_flags = RosegoldDragon::Brain::ProgressM2::Flags.new(
+      bot_y: -52,
+      time_of_day: 14_000_i64,
+      in_shelter: true,
+      explore_direction: "west",
+    )
+    res_wait = RosegoldDragon::Brain::ProgressM2.evaluate({} of String => Int32, "minecraft:overworld", mem, ug_wait_flags)
+    res_wait.recommended.should eq("explore {\"distance\": 32, \"direction\": \"west\"}")
+    res_wait.fallback.should eq("explore {\"distance\": 32, \"direction\": \"north\"}")
+
+    # Urgent eat_food survival override is NOT overridden even underground.
+    eat_ug_flags = RosegoldDragon::Brain::ProgressM2::Flags.new(
+      bot_y: -52,
+      health: 6.0,
+      food_bar: 10,
+      explore_direction: "east",
+    )
+    res_eat = RosegoldDragon::Brain::ProgressM2.evaluate(base_m2_inv, "minecraft:overworld", mem, eat_ug_flags)
+    res_eat.recommended.should eq("eat_food {}")
+  end
+
+  it "avoids coastal night lava_search when water bucket is needed or lava_search was blocked" do
+    mem = RosegoldDragon::Brain::Memory.new
+    portal_inv = base_m2_inv.merge({
+      "iron_pickaxe"    => 1,
+      "bucket"          => 1,
+      "flint_and_steel" => 1,
+      "cobblestone"     => 40,
+    })
+
+    coastal_night = RosegoldDragon::Brain::ProgressM2::Flags.new(
+      time_of_day: 15_000_i64,
+      nearby_water: true,
+      bot_y: 63,
+      explore_direction: "south",
+    )
+    res_water = RosegoldDragon::Brain::ProgressM2.evaluate(portal_inv, "minecraft:overworld", mem, coastal_night)
+    res_water.recommended.should eq("collect_fluid {\"fluid\": \"water\"}")
+
+    blocked_night = RosegoldDragon::Brain::ProgressM2::Flags.new(
+      time_of_day: 15_000_i64,
+      last_lava_search_blocked: true,
+      explore_direction: "south",
+    )
+    res_blocked = RosegoldDragon::Brain::ProgressM2.evaluate(portal_inv, "minecraft:overworld", mem, blocked_night)
+    res_blocked.recommended.should_not contain("lava_search")
+    res_blocked.recommended.should contain("explore")
+
+    blocked_step_rec, _ = RosegoldDragon::Brain::ProgressM2.s3_lava_search_step(2, "east", false, false, true)
+    blocked_step_rec.should eq("explore {\"distance\": 64, \"direction\": \"east\"}")
+  end
 end
