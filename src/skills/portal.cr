@@ -212,6 +212,53 @@ module RosegoldDragon
         nil
       end
 
+      def self.cast_stand_positions(
+        world : Nav::WorldView,
+        cell : Nav::BlockPos,
+        facing : Symbol,
+      ) : Array(Nav::BlockPos)
+        right, back = basis_for(facing)
+        rx, rz = right
+        bx, bz = back
+        fx = -bx
+        fz = -bz
+
+        scored = [] of {Nav::BlockPos, Int32, Int32, Float64}
+        [1, 2, 3].each do |front_dist|
+          [0, -1, 1, -2, 2].each do |du|
+            [0, -1, -2, -3, 1].each do |dy|
+              cand = Nav::BlockPos.new(
+                cell.x + front_dist * fx + du * rx,
+                cell.y + dy,
+                cell.z + front_dist * fz + du * rz,
+              )
+              head = cand.plus(0, 1, 0)
+              next if cand == cell || head == cell
+
+              floor = cand.plus(0, -1, 0)
+              next unless world.solid?(floor) && !Nav::Hazards.hazard?(world.block_name(floor))
+              next unless world.passable?(cand) && !Nav::Hazards.hazard?(world.block_name(cand))
+              next unless world.passable?(head) && !Nav::Hazards.hazard?(world.block_name(head))
+
+              ex = cand.x + 0.5
+              ey = cand.y + 1.62
+              ez = cand.z + 0.5
+              dx = (cell.x + 0.5) - ex
+              dy_eye = (cell.y + 0.5) - ey
+              dz = (cell.z + 0.5) - ez
+              dist_sq = dx * dx + dy_eye * dy_eye + dz * dz
+              next if dist_sq > 4.2 * 4.2
+
+              blockers = Fluids.blocking_blocks_on_ray(world, ex, ey, ez, cell).size
+              scored << {cand, blockers, (cand.y - cell.y).abs, dist_sq}
+            end
+          end
+        end
+
+        scored.sort_by! { |entry| {entry[1], entry[2], entry[3]} }
+        scored.map(&.[0])
+      end
+
       {% if @top_level.has_constant?("Rosegold") %}
         def self.build(
           bot,
@@ -249,26 +296,40 @@ module RosegoldDragon
                 wp_vec = Rosegold::Vec3i.new(wp.x, wp.y, wp.z)
                 dist = (wp_vec.centered_3d - bot.location).length
                 if dist > 6.0
-                  profile = Nav::Hazards.profile(bot.world.name)
-                  goal = Nav::BlockPos.new(wp.x, wp.y, wp.z)
-                  nav_opts = Nav::PathOptions.new(
-                    allow_dig: true,
-                    allow_bridge: true,
-                    allow_pillar: false,
-                    max_nodes: 24000,
-                    max_radius: Math.max(64, dist.to_i + 16),
-                    goal_tolerance: 3,
-                    hazard_profile: profile,
-                  )
-                  Nav::Executor.navigate_to(bot, goal, trace, nav_opts, deadline: deadline)
-                  # If we're still far, try the multi-leg approach used by Fluids.
-                  if bot.connected? && !bot.dead? && Time.instant < deadline && (wp_vec.centered_3d - bot.location).length > 8.0
-                    cap_deadline = Time.instant + 120.seconds
-                    approach_deadline = deadline < cap_deadline ? deadline : cap_deadline
-                    Fluids.approach_source(bot, wp_vec, approach_deadline, trace)
+                  if bot.inventory.count("water_bucket") <= 0 &&
+                     bot.inventory.count("bucket") > 0 &&
+                     nearby_obs.size < 4 &&
+                     inv.fetch("obsidian", 0) < 10
+                    surface_water = Fluids.find_source_blocks(bot, "water", radius: 48, limit: 8)
+                    unless surface_water.empty?
+                      water_budget_s = (deadline - Time.instant).total_seconds.to_i32.clamp(10, 45)
+                      Fluids.collect(bot, "water", trace: trace, memory: memory, max_radius: 48, max_time_s: water_budget_s)
+                      inv = InventoryMgr.snapshot_inventory(bot)
+                      dist = (wp_vec.centered_3d - bot.location).length
+                    end
                   end
-                  Fiber.yield
-                  lava_sources = Fluids.find_source_blocks(bot, "lava", radius: 48, limit: 8)
+                  if bot.connected? && !bot.dead? && Time.instant < deadline && dist > 6.0
+                    profile = Nav::Hazards.profile(bot.world.name)
+                    goal = Nav::BlockPos.new(wp.x, wp.y, wp.z)
+                    nav_opts = Nav::PathOptions.new(
+                      allow_dig: true,
+                      allow_bridge: true,
+                      allow_pillar: false,
+                      max_nodes: 24000,
+                      max_radius: Math.max(64, dist.to_i + 16),
+                      goal_tolerance: 3,
+                      hazard_profile: profile,
+                    )
+                    Nav::Executor.navigate_to(bot, goal, trace, nav_opts, deadline: deadline)
+                    # If we're still far, try the multi-leg approach used by Fluids.
+                    if bot.connected? && !bot.dead? && Time.instant < deadline && (wp_vec.centered_3d - bot.location).length > 8.0
+                      cap_deadline = Time.instant + 120.seconds
+                      approach_deadline = deadline < cap_deadline ? deadline : cap_deadline
+                      Fluids.approach_source(bot, wp_vec, approach_deadline, trace)
+                    end
+                    Fiber.yield
+                    lava_sources = Fluids.find_source_blocks(bot, "lava", radius: 48, limit: 8)
+                  end
                 end
               end
             end
@@ -293,6 +354,7 @@ module RosegoldDragon
               if Fluids.find_source_blocks(bot, "water", radius: 48, limit: 8).empty?
                 return ToolExecution.new(false, "Cannot cast portal: no water source block found within 48 blocks", {
                   "method" => JSON::Any.new("cast"),
+                  "reason" => JSON::Any.new("no_water"),
                 })
               end
             else
@@ -339,10 +401,23 @@ module RosegoldDragon
           end
 
           # 1. Build backing wall.
+          _right, back = basis_for(facing)
+          bx, bz = back
           portal_plan.steps.each do |step|
             break unless step.kind == StepKind::BuildBacking
             break if !bot.connected? || bot.dead? || Time.instant >= deadline
             Safety.check_and_react(bot, trace)
+            vec = Rosegold::Vec3i.new(step.pos.x, step.pos.y, step.pos.z)
+            if (vec.centered_3d - bot.eyes).length > 4.2
+              nav_opts = Nav::PathOptions.new(
+                allow_dig: false,
+                allow_bridge: true,
+                allow_pillar: true,
+                goal_tolerance: 2,
+              )
+              Nav::Executor.navigate_to(bot, step.pos.plus(-bx * 2, 0, -bz * 2), trace, nav_opts, deadline: deadline)
+              break if !bot.connected? || bot.dead? || Time.instant >= deadline
+            end
             place_solid_at(bot, step.pos)
           end
 
@@ -364,7 +439,7 @@ module RosegoldDragon
                 cell_ok = place_block_named(bot, step.pos, "obsidian")
                 last_reason = "place_obsidian_failed" unless cell_ok
               else
-                cell_ok, last_reason = cast_frame_cell(bot, step, memory, trace, deadline)
+                cell_ok, last_reason = cast_frame_cell(bot, step, facing, memory, trace, deadline)
               end
               break if cell_ok
             end
@@ -544,6 +619,7 @@ module RosegoldDragon
         private def self.cast_frame_cell(
           bot,
           step : PlanStep,
+          facing : Symbol,
           memory : Brain::Memory?,
           trace : Telemetry::Trace?,
           deadline : Time::Instant,
@@ -594,18 +670,73 @@ module RosegoldDragon
             # Already holding a lava bucket.
           end
 
-          backing = step.backing_pos || step.pos.plus(0, 0, 1)
+          _right, back = basis_for(facing)
+          bx, bz = back
+          world = Nav::RosegoldWorldView.new(bot)
+          stands = cast_stand_positions(world, step.pos, facing)
+
+          feet_vec = bot.location.block
+          feet_pos = Nav::BlockPos.new(feet_vec.x, feet_vec.y, feet_vec.z)
+          eyes = bot.eyes
+          on_front_side = (feet_pos.x - step.pos.x) * (-bx) + (feet_pos.z - step.pos.z) * (-bz) >= 1
+          already_positioned = on_front_side &&
+                               feet_pos != step.pos &&
+                               feet_pos.plus(0, 1, 0) != step.pos &&
+                               (cell_vec.centered_3d - eyes).length <= 4.0 &&
+                               Fluids.blocking_blocks_on_ray(world, eyes.x, eyes.y, eyes.z, step.pos).empty?
+
+          unless already_positioned
+            if !stands.empty?
+              target_stand = stands.first
+              opts0 = Nav::PathOptions.new(allow_dig: false, allow_bridge: true, allow_pillar: true, goal_tolerance: 0)
+              nav_ok = Nav::Executor.navigate_to(bot, target_stand, trace, opts0, deadline: deadline)
+              unless nav_ok || !bot.connected? || bot.dead? || Time.instant >= deadline
+                opts1 = Nav::PathOptions.new(allow_dig: false, allow_bridge: true, allow_pillar: true, goal_tolerance: 1)
+                Nav::Executor.navigate_to(bot, target_stand, trace, opts1, deadline: deadline)
+              end
+            else
+              front_fallback = step.pos.plus(-bx * 2, 0, -bz * 2)
+              opts = Nav::PathOptions.new(allow_dig: false, allow_bridge: true, allow_pillar: true, goal_tolerance: 2)
+              Nav::Executor.navigate_to(bot, front_fallback, trace, opts, deadline: deadline)
+            end
+          end
+
+          return {false, "timeout"} if Time.instant >= deadline
+          return {false, "disconnected"} unless bot.connected? && !bot.dead?
+
+          cell_blk = bot.block_at(cell_vec)
+          if cell_blk && !Nav::WorldView.non_solid_block?(cell_blk.name) && cell_blk.name.lchop("minecraft:") != "obsidian"
+            clear_block_at(bot, step.pos)
+          end
+
+          backing = step.backing_pos || step.pos.plus(bx, 0, bz)
           bvec = Rosegold::Vec3i.new(backing.x, backing.y, backing.z)
           face = face_toward(bvec, cell_vec)
           place_solid_at(bot, backing)
-
-          # Navigate near cell (pillar if needed for top rows).
-          if (cell_vec.centered_3d - bot.eyes).length > 4.2
-            opts = Nav::PathOptions.new(allow_dig: false, allow_bridge: true, allow_pillar: true, goal_tolerance: 2)
-            Nav::Executor.navigate_to(bot, step.pos, trace, opts, deadline: deadline)
+          b_blk = bot.block_at(bvec)
+          if b_blk.nil? || Nav::WorldView.non_solid_block?(b_blk.name)
+            place_solid_at(bot, backing.plus(0, -1, 0))
+            place_solid_at(bot, backing)
+            b_blk = bot.block_at(bvec)
           end
 
-          unless Fluids.place(bot, "lava", step.pos, bvec, face, trace: trace)
+          bvec_solid = !!(b_blk && !Nav::WorldView.non_solid_block?(b_blk.name) && !Nav::Hazards.hazard?(b_blk.name))
+          lava_placed = if bvec_solid
+                          Fluids.place(bot, "lava", step.pos, bvec, face, trace: trace)
+                        else
+                          false
+                        end
+
+          unless lava_placed
+            if support = Nav::Executor.find_placement_support(bot, step.pos)
+              sup_against, sup_face = support
+              if sup_against != bvec || sup_face != face
+                lava_placed = Fluids.place(bot, "lava", step.pos, sup_against, sup_face, trace: trace)
+              end
+            end
+          end
+
+          unless lava_placed
             return {false, "lava_place_failed"}
           end
 
@@ -617,9 +748,43 @@ module RosegoldDragon
           end
 
           wpos = step.water_pos || step.pos.plus(0, 1, 0)
-          w_against = wpos.plus(0, -1, 0)
-          w_vec = Rosegold::Vec3i.new(w_against.x, w_against.y, w_against.z)
-          Fluids.place(bot, "water", wpos, w_vec, BlockFace::Top, trace: trace)
+          wpos_vec = Rosegold::Vec3i.new(wpos.x, wpos.y, wpos.z)
+          if (wpos_vec.centered_3d - bot.eyes).length > 4.2 && Time.instant < deadline
+            w_stand = stands.first? || step.pos.plus(-bx * 2, 0, -bz * 2)
+            w_opts = Nav::PathOptions.new(allow_dig: false, allow_bridge: true, allow_pillar: true, goal_tolerance: 1)
+            Nav::Executor.navigate_to(bot, w_stand, trace, w_opts, deadline: deadline)
+          end
+          w_back = wpos.plus(bx, 0, bz)
+          w_back_vec = Rosegold::Vec3i.new(w_back.x, w_back.y, w_back.z)
+          w_back_face = face_toward(w_back_vec, wpos_vec)
+          place_solid_at(bot, w_back)
+
+          w_back_blk = bot.block_at(w_back_vec)
+          w_back_solid = !!(w_back_blk && !Nav::WorldView.non_solid_block?(w_back_blk.name))
+          water_placed = if w_back_solid
+                           Fluids.place(bot, "water", wpos, w_back_vec, w_back_face, trace: trace)
+                         else
+                           false
+                         end
+
+          unless water_placed
+            if support = Nav::Executor.find_placement_support(bot, wpos)
+              sup_against, sup_face = support
+              if sup_against != w_back_vec || sup_face != w_back_face
+                water_placed = Fluids.place(bot, "water", wpos, sup_against, sup_face, trace: trace)
+              end
+            end
+          end
+
+          unless water_placed
+            w_below = wpos.plus(0, -1, 0)
+            w_below_vec = Rosegold::Vec3i.new(w_below.x, w_below.y, w_below.z)
+            w_below_blk = bot.block_at(w_below_vec)
+            if w_below_blk && !Nav::WorldView.non_solid_block?(w_below_blk.name)
+              Fluids.place(bot, "water", wpos, w_below_vec, BlockFace::Top, trace: trace)
+            end
+          end
+
           bot.wait_ticks(8) if bot.connected?
 
           after = bot.block_at(cell_vec).try(&.name.lchop("minecraft:"))
@@ -671,12 +836,13 @@ module RosegoldDragon
             candidates << cand
           end
 
-          # Prefer spots clear of the portal cell and dry air blocks first.
+          # Prefer spots well clear of the portal cell (>= 3 blocks away) and dry air blocks first.
           ordered = candidates.sort_by do |cand|
-            near_portal = cand.manhattan(avoid_cell) < 2 ? 1 : 0
+            dist = cand.manhattan(avoid_cell)
+            near_portal = dist < 2 ? 2 : (dist < 3 ? 1 : 0)
             blk_name = bot.block_at(Rosegold::Vec3i.new(cand.x, cand.y, cand.z)).try(&.name)
             is_water = blk_name && Nav::WorldView.water_block?(blk_name) ? 1 : 0
-            {near_portal, is_water}
+            {near_portal, is_water, -dist}
           end
 
           ordered.each do |cand|

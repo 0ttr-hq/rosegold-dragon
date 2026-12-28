@@ -476,6 +476,8 @@ module RosegoldDragon
           3.times do
             break unless bot.connected? && !bot.dead?
             Safety.check_and_react(bot, trace)
+            against_blk = bot.block_at(against)
+            return false if against_blk.nil? || Nav::WorldView.non_solid_block?(against_blk.name)
             return false if bot.inventory.count(filled_item) <= 0
             return false unless bot.inventory.pick(filled_item)
 

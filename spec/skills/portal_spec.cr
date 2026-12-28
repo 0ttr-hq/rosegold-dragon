@@ -115,4 +115,84 @@ describe RosegoldDragon::Skills::Portal do
       end
     end
   end
+
+  describe ".cast_stand_positions" do
+    it "returns front-side solid stands within reach and never includes the cell itself" do
+      world = RosegoldDragon::Nav::InMemoryWorldView.new(ground_y: 63)
+      cell = RosegoldDragon::Nav::BlockPos.new(10, 64, 20)
+      # Build backing wall behind north-facing portal (z = 21)
+      (9..13).each do |x|
+        (64..68).each { |y| world.set(x, y, 21, "cobblestone") }
+      end
+
+      stands = RosegoldDragon::Skills::Portal.cast_stand_positions(world, cell, :north)
+      stands.should_not be_empty
+      stands.should_not contain(cell)
+
+      stands.each do |stand|
+        # North facing has back=+Z, so front is -Z (stand.z < cell.z).
+        stand.z.should be < cell.z
+        stand.plus(0, 1, 0).should_not eq(cell)
+        world.solid?(stand.plus(0, -1, 0)).should be_true
+        world.passable?(stand).should be_true
+        world.passable?(stand.plus(0, 1, 0)).should be_true
+
+        dx = (cell.x + 0.5) - (stand.x + 0.5)
+        dy = (cell.y + 0.5) - (stand.y + 1.62)
+        dz = (cell.z + 0.5) - (stand.z + 0.5)
+        Math.sqrt(dx * dx + dy * dy + dz * dz).should be <= 4.2
+      end
+
+      # Closest unobstructed front stand is directly in front at (10, 64, 19).
+      stands.first.should eq(RosegoldDragon::Nav::BlockPos.new(10, 64, 19))
+    end
+
+    it "prefers stands with unobstructed line-of-sight over blocked stands" do
+      world = RosegoldDragon::Nav::InMemoryWorldView.new(ground_y: 63)
+      cell = RosegoldDragon::Nav::BlockPos.new(10, 65, 20)
+      # Put a pillar directly in front of the cell at (10, 64..66, 19) blocking (10, 64, 18).
+      world.set(10, 64, 19, "stone")
+      world.set(10, 65, 19, "stone")
+      world.set(10, 66, 19, "stone")
+
+      stands = RosegoldDragon::Skills::Portal.cast_stand_positions(world, cell, :north)
+      stands.should_not be_empty
+
+      best = stands.first
+      blockers = RosegoldDragon::Skills::Fluids.blocking_blocks_on_ray(
+        world,
+        best.x + 0.5,
+        best.y + 1.62,
+        best.z + 0.5,
+        cell,
+      )
+      blockers.should be_empty
+    end
+
+    it "handles elevated cells above ground level" do
+      world = RosegoldDragon::Nav::InMemoryWorldView.new(ground_y: 63)
+      # Cell at y = 67 (3 blocks above ground_y + 1 = 64)
+      cell = RosegoldDragon::Nav::BlockPos.new(10, 67, 20)
+
+      stands = RosegoldDragon::Skills::Portal.cast_stand_positions(world, cell, :east)
+      stands.should_not be_empty
+      stands.each do |stand|
+        # East facing has back=-X, so front is +X (stand.x > cell.x).
+        stand.x.should be > cell.x
+        stand.y.should eq(64)
+      end
+      stands.first.should eq(RosegoldDragon::Nav::BlockPos.new(11, 64, 20))
+    end
+
+    it "excludes stands on or in hazards" do
+      world = RosegoldDragon::Nav::InMemoryWorldView.new(ground_y: 63)
+      cell = RosegoldDragon::Nav::BlockPos.new(10, 64, 20)
+      world.set(10, 63, 19, "magma_block")
+      world.set(10, 64, 18, "lava")
+
+      stands = RosegoldDragon::Skills::Portal.cast_stand_positions(world, cell, :north)
+      stands.should_not contain(RosegoldDragon::Nav::BlockPos.new(10, 64, 19))
+      stands.should_not contain(RosegoldDragon::Nav::BlockPos.new(10, 64, 18))
+    end
+  end
 end

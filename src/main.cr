@@ -90,6 +90,7 @@ module RosegoldDragon
       @nether_legs_in_dir = 0
       @nearby_obsidian = false
       @nearby_lava = false
+      @nearby_water = false
       @nearby_gravel = false
       @lava_search_turns = 0
       @consecutive_gather_out_of_reach = 0
@@ -501,6 +502,9 @@ module RosegoldDragon
           lv = lava_sources.first
           @memory.set("lava_pool", bot.world.name, lv.x, lv.y, lv.z)
         end
+        Fiber.yield
+        water_sources = Skills::Fluids.find_source_blocks(bot, "water", radius: 48, limit: 4)
+        @nearby_water = !water_sources.empty?
       end
     end
 
@@ -556,6 +560,7 @@ module RosegoldDragon
         nether_legs_in_dir: @nether_legs_in_dir,
         nearby_obsidian: @nearby_obsidian,
         nearby_lava: @nearby_lava,
+        nearby_water: @nearby_water,
         nearby_gravel: @nearby_gravel,
         nearby_passive_food: nearby_passive,
         nearby_berries: nearby_berries,

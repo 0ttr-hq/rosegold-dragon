@@ -588,4 +588,56 @@ describe RosegoldDragon::Brain::ProgressM2 do
     res_two = RosegoldDragon::Brain::ProgressM2.evaluate(inv, "minecraft:overworld", mem, two_fails)
     res_two.recommended.should eq("explore {\"distance\": 32, \"direction\": \"west\"}")
   end
+
+  it "collects a water_bucket before going to lava in S3 when water is nearby" do
+    inv = base_m2_inv.merge({
+      "iron_pickaxe"    => 1,
+      "bucket"          => 1,
+      "flint_and_steel" => 1,
+      "cobblestone"     => 40,
+    })
+
+    # With lava_pool in memory and nearby_water=true, recommends collect_fluid water first.
+    mem_lava = RosegoldDragon::Brain::Memory.new
+    mem_lava.set("lava_pool", "overworld", 40, -50, -18)
+    flags_water = RosegoldDragon::Brain::ProgressM2::Flags.new(
+      nearby_water: true,
+      explore_direction: "east",
+    )
+    res_mem = RosegoldDragon::Brain::ProgressM2.evaluate(inv, "minecraft:overworld", mem_lava, flags_water)
+    res_mem.stage.should eq(RosegoldDragon::Brain::ProgressM2::Stage::S3Portal)
+    res_mem.recommended.should eq("collect_fluid {\"fluid\": \"water\"}")
+    res_mem.fallback.should eq("explore {\"distance\": 64, \"direction\": \"east\"}")
+
+    # With nearby_lava=true and nearby_water=true, still recommends collect_fluid water first.
+    mem_empty = RosegoldDragon::Brain::Memory.new
+    flags_both = RosegoldDragon::Brain::ProgressM2::Flags.new(
+      nearby_lava: true,
+      nearby_water: true,
+      explore_direction: "north",
+    )
+    res_both = RosegoldDragon::Brain::ProgressM2.evaluate(inv, "minecraft:overworld", mem_empty, flags_both)
+    res_both.stage.should eq(RosegoldDragon::Brain::ProgressM2::Stage::S3Portal)
+    res_both.recommended.should eq("collect_fluid {\"fluid\": \"water\"}")
+
+    # Once carrying a water_bucket, proceeds to build_portal.
+    inv_with_water = inv.reject { |k, _| k == "bucket" }.merge({"water_bucket" => 1})
+    res_ready_mem = RosegoldDragon::Brain::ProgressM2.evaluate(inv_with_water, "minecraft:overworld", mem_lava, flags_water)
+    res_ready_mem.stage.should eq(RosegoldDragon::Brain::ProgressM2::Stage::S3Portal)
+    res_ready_mem.recommended.should eq("build_portal {\"method\": \"auto\"}")
+
+    res_ready_lava = RosegoldDragon::Brain::ProgressM2.evaluate(inv_with_water, "minecraft:overworld", mem_empty, flags_both)
+    res_ready_lava.recommended.should eq("build_portal {\"method\": \"auto\"}")
+
+    # Stagnation on collect_fluid switches to explore in the next cardinal direction.
+    flags_stag = RosegoldDragon::Brain::ProgressM2::Flags.new(
+      nearby_water: true,
+      nearby_lava: true,
+      explore_direction: "east",
+      consecutive_same_rec: 3,
+    )
+    res_stag = RosegoldDragon::Brain::ProgressM2.evaluate(inv, "minecraft:overworld", mem_lava, flags_stag)
+    res_stag.recommended.should eq("explore {\"distance\": 64, \"direction\": \"south\"}")
+    mem_lava.has?("lava_pool").should be_true
+  end
 end

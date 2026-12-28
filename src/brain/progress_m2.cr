@@ -59,6 +59,7 @@ module RosegoldDragon
         property nether_legs_in_dir : Int32
         property nearby_obsidian : Bool
         property nearby_lava : Bool
+        property nearby_water : Bool
         property nearby_gravel : Bool
         property nearby_passive_food : Bool
         property nearby_berries : Bool
@@ -95,6 +96,7 @@ module RosegoldDragon
           @nether_legs_in_dir : Int32 = 0,
           @nearby_obsidian : Bool = false,
           @nearby_lava : Bool = false,
+          @nearby_water : Bool = false,
           @nearby_gravel : Bool = false,
           @nearby_passive_food : Bool = false,
           @nearby_berries : Bool = false,
@@ -201,6 +203,7 @@ module RosegoldDragon
         flint = inv_count(inventory, "flint")
         obsidian = inv_count(inventory, "obsidian")
         water_bucket = inv_count(inventory, "water_bucket")
+        empty_buckets = inv_count(inventory, "bucket")
         blaze_rods = inv_count(inventory, "blaze_rod")
         ender_pearls = inv_count(inventory, "ender_pearl")
 
@@ -258,7 +261,7 @@ module RosegoldDragon
                  end
             {Stage::S4Enter, rec, fb, false}
           elsif s2_done && has_sword
-            rec, fb = s3_recommendation(flags, memory, obsidian, exp_dir, is_night)
+            rec, fb = s3_recommendation(flags, memory, obsidian, exp_dir, is_night, water_bucket, empty_buckets)
             {Stage::S3Portal, rec, fb, false}
           elsif !s0_done
             rec = s0_recommended(inventory, has_table, has_furnace, has_stone_or_better_pick, has_sword)
@@ -289,7 +292,7 @@ module RosegoldDragon
             rec = s2_recommended(inventory, has_iron_pick, has_bucket, has_flint_and_steel, has_shield, iron_ingots, flint, cobble, needs_table_wood: !has_table_present)
             {Stage::S2Kit, rec, exp_step, false}
           else
-            rec, fb = s3_recommendation(flags, memory, obsidian, exp_dir, is_night)
+            rec, fb = s3_recommendation(flags, memory, obsidian, exp_dir, is_night, water_bucket, empty_buckets)
             {Stage::S3Portal, rec, fb, false}
           end
 
@@ -409,7 +412,13 @@ module RosegoldDragon
         obsidian : Int32,
         exp_dir : String,
         is_night : Bool,
+        water_bucket : Int32 = 0,
+        empty_buckets : Int32 = 0,
       ) : {String, String}
+        if water_bucket == 0 && empty_buckets > 0 && obsidian < 10 && !flags.nearby_obsidian && flags.nearby_water
+          return {"collect_fluid {\"fluid\": \"water\"}", "explore {\"distance\": 64, \"direction\": \"#{exp_dir}\"}"}
+        end
+
         if s3_can_build_portal?(flags, memory, obsidian)
           fb = if flags.nearby_obsidian
                  "build_portal {\"method\": \"repair\"}"
@@ -453,6 +462,8 @@ module RosegoldDragon
           end
           if is_night
             return s3_lava_search_step(lava_search_turns, next_explore_dir, true, in_shelter)
+          elsif recommended.starts_with?("collect_fluid ")
+            return {"explore {\"distance\": 64, \"direction\": \"#{next_explore_dir}\"}", stage_fb}
           elsif recommended.starts_with?("explore ")
             return {"mine_ore {\"ore\": \"lava_search\", \"count\": 1}", "explore {\"distance\": 64, \"direction\": \"#{next_explore_dir}\"}"}
           elsif recommended.starts_with?("mine_ore ")
