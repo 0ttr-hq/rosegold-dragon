@@ -607,6 +607,21 @@ module RosegoldDragon
           dug = 0
           while y >= target_y && bot.connected? && !bot.dead? && dug < 12
             pos = Rosegold::Vec3i.new(feet.x, y, feet.z)
+
+            # Safety: check the block directly beneath the one we are about to
+            # dig.  If it is lava (or air over lava), breaking the current block
+            # would drop the bot into the lava pool.  Stop early so the bot
+            # stays on solid ground with line-of-sight to the source.
+            below = Rosegold::Vec3i.new(feet.x, y - 1, feet.z)
+            below_blk = bot.block_at(below)
+            if below_blk
+              below_name = below_blk.name.lchop("minecraft:")
+              if below_name == "lava" || below_name == "flowing_lava"
+                # The block beneath what we would dig is lava; stop here.
+                break
+              end
+            end
+
             blk = bot.block_at(pos)
             if blk
               name = blk.name.lchop("minecraft:")

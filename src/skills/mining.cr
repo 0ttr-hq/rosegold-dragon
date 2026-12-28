@@ -287,7 +287,7 @@ module RosegoldDragon
                     torches_placed += maybe_place_torch(bot, blocks_dug)
                     if is_lava_search && blocks_dug % 4 == 0
                       record_nearby_lava(bot, effective_memory, radius: 24)
-                      if effective_memory.has?("lava_pool")
+                      if lava_pool_within_range?(bot, effective_memory, 10.0)
                         dug_ok = false
                         break
                       end
@@ -303,7 +303,7 @@ module RosegoldDragon
                     break
                   end
                 end
-                break if flooded || (is_lava_search && effective_memory.has?("lava_pool"))
+                break if flooded || (is_lava_search && lava_pool_within_range?(bot, effective_memory, 10.0))
                 if dug_ok
                   step_dest = feet.plus(dx, -1, dz)
                   begin
@@ -371,7 +371,7 @@ module RosegoldDragon
                 torches_placed += maybe_place_torch(bot, blocks_dug)
                 if is_lava_search && blocks_dug % 4 == 0
                   record_nearby_lava(bot, effective_memory, radius: 24)
-                  if effective_memory.has?("lava_pool")
+                  if lava_pool_within_range?(bot, effective_memory, 10.0)
                     dug_step = false
                     break
                   end
@@ -387,7 +387,7 @@ module RosegoldDragon
                 break
               end
             end
-            break if flooded || (is_lava_search && effective_memory.has?("lava_pool"))
+            break if flooded || (is_lava_search && lava_pool_within_range?(bot, effective_memory, 10.0))
             break unless dug_step
 
             begin
@@ -704,6 +704,17 @@ module RosegoldDragon
             }),
           }
           ToolExecution.new(true, "Found lava_pool at (#{wp.x}, #{wp.y}, #{wp.z}) (blocks_dug=#{blocks_dug}, y=#{final_y})", details)
+        end
+
+        # Returns true when a lava_pool waypoint exists AND is within `range`
+        # blocks of the bot.  Used to decide whether to stop digging and
+        # transition to the approach/collect phase.
+        private def self.lava_pool_within_range?(bot, memory : Brain::Memory?, range : Float64) : Bool
+          return false unless memory
+          wp = memory.get("lava_pool")
+          return false unless wp
+          wp_vec = Rosegold::Vec3i.new(wp.x, wp.y, wp.z)
+          (wp_vec.centered_3d - bot.location).length <= range
         end
 
         private def self.record_nearby_lava(bot, memory : Brain::Memory?, radius : Int32 = 24) : Nil
