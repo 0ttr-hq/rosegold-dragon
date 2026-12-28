@@ -74,6 +74,24 @@ module RosegoldDragon
         "gravel",
       ]
 
+      DISPOSABLE_SCAFFOLD_BLOCKS = [
+        "dirt",
+        "cobbled_deepslate",
+        "netherrack",
+        "sand",
+        "gravel",
+        "stone",
+        "oak_planks",
+        "spruce_planks",
+        "birch_planks",
+        "acacia_planks",
+        "dark_oak_planks",
+        "jungle_planks",
+        "cherry_planks",
+        "mangrove_planks",
+        "cobblestone",
+      ]
+
       PICKAXES = [
         "netherite_pickaxe",
         "diamond_pickaxe",
@@ -215,6 +233,13 @@ module RosegoldDragon
         SCAFFOLD_BLOCKS.find { |blk| inv.fetch(blk, 0) > 0 }
       end
 
+      def self.best_disposable_scaffold(inv : Hash(String, Int32), reserve_cobble : Int32 = 0) : String?
+        DISPOSABLE_SCAFFOLD_BLOCKS.find do |blk|
+          needed = blk == "cobblestone" ? Math.max(0, reserve_cobble) : 0
+          inv.fetch(blk, 0) > needed
+        end
+      end
+
       def self.total_scaffold_count(inv : Hash(String, Int32)) : Int32
         SCAFFOLD_BLOCKS.sum { |blk| Math.max(0, inv.fetch(blk, 0)) }
       end
@@ -239,6 +264,12 @@ module RosegoldDragon
 
       def self.any_plank_in(inv : Hash(String, Int32)) : String?
         WOOD_PLANKS.find { |p| inv.fetch(p, 0) > 0 }
+      end
+
+      def self.best_plank_in(inv : Hash(String, Int32)) : String?
+        present = WOOD_PLANKS.select { |p| inv.fetch(p, 0) > 0 }
+        return nil if present.empty?
+        present.max_by { |p| inv.fetch(p, 0) }
       end
 
       def self.any_log_in(inv : Hash(String, Int32)) : String?
@@ -279,6 +310,8 @@ module RosegoldDragon
           next if slot.empty?
           inv[slot.name] += slot.count.to_i32
         end
+        off = bot.inventory.off_hand
+        inv[off.name] += off.count.to_i32 unless off.empty?
         inv
       end
 
@@ -301,6 +334,21 @@ module RosegoldDragon
         blk = best_scaffold(inv)
         return nil unless blk
         bot.inventory.pick(blk) ? blk : nil
+      end
+
+      def self.pick_disposable_scaffold(bot, reserve_cobble : Int32 = 0) : String?
+        inv = snapshot_inventory(bot)
+        blk = best_disposable_scaffold(inv, reserve_cobble: reserve_cobble)
+        return nil unless blk
+        bot.inventory.pick(blk) ? blk : nil
+      end
+
+      def self.pick_cobblestone_or_scaffold(bot, cobble_only : Bool = false) : String?
+        if bot.inventory.count("cobblestone") > 0 && bot.inventory.pick("cobblestone")
+          return "cobblestone"
+        end
+        return nil if cobble_only
+        pick_scaffold_block(bot)
       end
     end
   end

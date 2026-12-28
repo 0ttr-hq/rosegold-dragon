@@ -29,6 +29,20 @@ module RosegoldDragon
         end
       end
 
+      def self.staircase_seal_positions(feet : Nav::BlockPos, dx : Int32, dz : Int32) : Array(Nav::BlockPos)
+        [feet.plus(-dx, 1, -dz), feet.plus(-dx, 2, -dz)]
+      end
+
+      def self.seal_staircase_behind(bot, feet : Nav::BlockPos, dx : Int32, dz : Int32) : Int32
+        placed = 0
+        staircase_seal_positions(feet, dx, dz).each do |pos|
+          if needs_block?(bot, pos)
+            placed += 1 if place_block_at(bot, pos)
+          end
+        end
+        placed
+      end
+
       def self.build_shelter(bot, trace : Telemetry::Trace? = nil) : ToolExecution
         Safety.check_and_react(bot, trace)
         world = Nav::RosegoldWorldView.new(bot)

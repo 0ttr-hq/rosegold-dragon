@@ -33,3 +33,54 @@ All gaps listed below will be implemented directly in `rosegold-dragon` on top o
 | Stronghold Triangulation | Finding the stronghold requires throwing Eyes of Ender and solving geometry from their flight paths. | M3 | Track spawned `eye_of_ender` entity positions over 20 to 40 ticks across two spaced throws, intersect horizontal rays, navigate to the intersection, and dig down safely. |
 | Ender Dragon Fight | The final encounter combines vertical crystal targeting, knockback survival, dragon breath avoidance, and perch melee windows. | M4 | Use tracked entities and `BossEvent` health state to destroy exposed and caged End crystals with bow or pillar-and-shield, deploy water bucket on launch, avoid area-effect clouds, and attack during perch phases. |
 | Compact Snapshot Encoding | Raw chunk sections and entity tables exceed local LLM context budgets and degrade reasoning latency. | M0 (baseline), M1-M4 (phase views) | M0 implements `StateSnapshot` with deterministic trimming to `<= 2,000` estimated tokens. Later milestones add progression-aware summaries (nearby ores, shelter status, Nether structures, crystal count, and boss health). |
+
+## Re-audit, 2026-12-26
+
+Checked against `RosegoldMC/rosegold.cr` main and `rosegold-dragon` main `8bfc75a`.
+
+**Upstream drift: none.** rosegold.cr main is still `d06b12e585115c5af9732592744d280011b814d6` (0 commits since the audit above, latest tag `v0.13.0`). Nothing in the list was fixed upstream, and the pinned shard is current.
+
+### Status of the gaps this repository planned to build
+
+| Capability gap | Status on `8bfc75a` | Evidence | Blocks |
+| --- | --- | --- | --- |
+| 3D A* pathfinding | Done | `src/nav/astar.cr`, `src/nav/executor.cr`, `spec/nav/` | Nothing. Long-distance travel still needs segmenting (M3). |
+| Hazard avoidance | Done for the overworld | `src/nav/hazards.cr`, `src/skills/safety.cr` | M2 needs a Nether profile and ghast and fireball reflexes. |
+| Smelting loop | Done | `Skills::Smelt.run` in `src/skills/craft_smelt.cr` | Nothing. |
+| Confirmed mining and drop pickup | Partly done | `mine_block_confirmed` and drop pickup in `src/skills/gather.cr`. No vein mining and no lava peek check. | M2 (iron mining underground). |
+| Combat cooldown, shield, and bow | Partly done | `Combat.cooldown_ticks_for` paces melee. No shield, no bow, no strafing anywhere in `src/`. | M2 (shield against blazes), M4 (bow for crystals). |
+| Armor and hotbar management | Not started | No armor or hotbar code in `src/`. | M3 and M4 entry kit. |
+| Shelter and portal building | Shelter done, portal not started | `src/skills/build.cr` | M2. |
+| Stronghold triangulation | Not started | | M3. |
+| Ender Dragon fight | Not started | | M4. |
+| Compact snapshot encoding | Baseline done, phase views not started | `StateSnapshot#bounded` in `src/brain/snapshot.cr`; `KEY_BLOCKS` is a fixed overworld list. | M2 to M4. |
+
+### Corrections to the capability table above
+
+- "Accurate vanilla physics and water buoyancy" is too strong. Water is an approximation (upstream #57), and lava, climbing, and explosion knockback are not modelled at all.
+- Boss bar state lives on `Client` (`bot.client.boss_bar_states`), not on `Bot`, and has no Bot-level event (upstream #280).
+- `EntitySnapshot` carries id, uuid, type, position, velocity, yaw, pitch, and `on_ground` only. Tracked entity data (for example the dragon's phase) must be read from `bot.world.entities[id].tracked_data`.
+
+### Upstream capabilities that M2 to M4 depend on
+
+| Need | Milestone | Upstream state at `d06b12e` | Upstream issue | Severity for this project |
+| --- | --- | --- | --- | --- |
+| Dimension change through a portal | M2, M3, M4 | Handled: `Respawn` swaps the dimension, and `bot.world.name` reads it. No event; the bot polls. | #303 (open) | Workable. Poll `bot.world.name`. |
+| Lava movement | M2 | Not modelled. A bot in lava runs air physics and is corrected by the server. | #57 (open, lava is a listed item) | High, mitigated by avoidance only. A lava fall is treated as fatal. |
+| Explosion knockback | M2 (ghast), M4 (crystals) | No explosion packet handler. | #270 (open) | Medium. Expect a server position correction after a blast. |
+| Climbing (ladders, vines) | M3 | Not modelled. | #265 (open) | Low. The bot digs staircases and does not use ladders. |
+| Bed use confirmation | M3, M4 | `use_hand` on a bed works; no sleep state or spawn-set confirmation. | #300 (open) | Low. Confirm by the chat message or by dying once in a test. |
+| Boss bar on `Bot` | M4 | State on `Client` only. | #280 (open) | Low. Read it from `bot.client`. |
+| Boat steering | M3 (ocean crossings) | Not implemented. | #274, #304 (open) | Medium, seed dependent. The bot swims. |
+| Fall damage estimate | M2 to M4 | Fall distance tracked; no estimate API. | #273 (open) | Low. `Nav::Hazards.safe_fall?` covers it locally. |
+| Ender dragon part entities | M4 | The dragon is one pickable 16 x 8 box. Vanilla targets 8 part entities and quarters damage on every part except the head, so every Rosegold melee hit counts as a body hit. | #430 (filed 2026-12-26) | Critical for the M4 perch phase. Workaround: send `Serverbound::Attack` with id `dragon_id + 1` (the head) through `bot.client`. |
+| Leaving the End after the kill | M4 | The win game event is only logged, and `Bot#respawn` does nothing while health is above zero. | #431 (filed 2026-12-26) | Critical for ending a run cleanly, not for scoring the kill. Workaround: queue `Serverbound::ClientStatus.new(:respawn)` through `bot.client`. |
+
+Nothing upstream blocks M2 outright. The two critical gaps are both in M4 and both have a local workaround, so they do not block starting M4 either. They were filed because a workaround that pokes at `bot.client` is fragile.
+
+Issues filed in this audit:
+
+- https://github.com/RosegoldMC/rosegold.cr/issues/430
+- https://github.com/RosegoldMC/rosegold.cr/issues/431
+
+No new issue was filed for lava, explosions, climbing, portals, beds, boss bars, boats, or fall damage, because each already has an open upstream issue.
