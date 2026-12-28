@@ -69,6 +69,8 @@ module RosegoldDragon
         {1, 3}, {2, 3},
       ]
 
+      STALE_LAVA_REASONS = Set{"no_path", "timeout", "out_of_reach", "no_los", "no_stand"}
+
       def self.basis_for(facing : Symbol) : {Tuple(Int32, Int32), Tuple(Int32, Int32)}
         case facing
         when :north
@@ -258,10 +260,12 @@ module RosegoldDragon
                     goal_tolerance: 3,
                     hazard_profile: profile,
                   )
-                  Nav::Executor.navigate_to(bot, goal, trace, nav_opts)
+                  Nav::Executor.navigate_to(bot, goal, trace, nav_opts, deadline: deadline)
                   # If we're still far, try the multi-leg approach used by Fluids.
-                  if bot.connected? && !bot.dead? && (wp_vec.centered_3d - bot.location).length > 8.0
-                    approach_res = Fluids.approach_source(bot, wp_vec, Time.instant + 120.seconds, trace)
+                  if bot.connected? && !bot.dead? && Time.instant < deadline && (wp_vec.centered_3d - bot.location).length > 8.0
+                    cap_deadline = Time.instant + 120.seconds
+                    approach_deadline = deadline < cap_deadline ? deadline : cap_deadline
+                    Fluids.approach_source(bot, wp_vec, approach_deadline, trace)
                   end
                   Fiber.yield
                   lava_sources = Fluids.find_source_blocks(bot, "lava", radius: 48, limit: 8)
@@ -331,7 +335,7 @@ module RosegoldDragon
               goal_tolerance: 4,
               hazard_profile: profile,
             )
-            Nav::Executor.navigate_to(bot, nav_goal, trace, nav_opts)
+            Nav::Executor.navigate_to(bot, nav_goal, trace, nav_opts, deadline: deadline)
           end
 
           # 1. Build backing wall.
@@ -355,11 +359,12 @@ module RosegoldDragon
             cell_ok = false
             last_reason = "unknown"
             3.times do
+              break if !bot.connected? || bot.dead? || Time.instant >= deadline
               if chosen == :mine && bot.inventory.count("obsidian") > 0
                 cell_ok = place_block_named(bot, step.pos, "obsidian")
                 last_reason = "place_obsidian_failed" unless cell_ok
               else
-                cell_ok, last_reason = cast_frame_cell(bot, step, memory, trace)
+                cell_ok, last_reason = cast_frame_cell(bot, step, memory, trace, deadline)
               end
               break if cell_ok
             end
@@ -384,7 +389,7 @@ module RosegoldDragon
           end
 
           # 4. Light the portal.
-          lit = light(bot, portal_plan, trace: trace)
+          lit = light(bot, portal_plan, trace: trace, deadline: deadline)
           if lit
             center = portal_plan.interior_cells.first
             memory.try &.set("home_portal", bot.world.name, center.x, center.y, center.z)
@@ -399,7 +404,7 @@ module RosegoldDragon
           ToolExecution.new(lit, summary, details)
         end
 
-        def self.light(bot, portal_plan : PortalPlan, trace : Telemetry::Trace? = nil) : Bool
+        def self.light(bot, portal_plan : PortalPlan, trace : Telemetry::Trace? = nil, deadline : Time::Instant? = nil) : Bool
           return false unless bot.connected? && !bot.dead?
           return false if bot.inventory.count("flint_and_steel") <= 0
 
@@ -416,7 +421,7 @@ module RosegoldDragon
 
             if (bvec.centered_3d - bot.eyes).length > 4.2
               opts = Nav::PathOptions.new(allow_dig: false, allow_bridge: false, allow_pillar: false, goal_tolerance: 2)
-              Nav::Executor.navigate_to(bot, bcell.plus(0, 1, 0), trace, opts)
+              Nav::Executor.navigate_to(bot, bcell.plus(0, 1, 0), trace, opts, deadline: deadline)
             end
 
             next unless bot.inventory.pick("flint_and_steel")
@@ -458,7 +463,7 @@ module RosegoldDragon
           2.times do |attempt|
             break if !bot.connected? || bot.dead? || Time.instant >= deadline
             opts = Nav::PathOptions.new(allow_dig: false, allow_bridge: false, allow_pillar: false, goal_tolerance: 0)
-            Nav::Executor.navigate_to(bot, target_pos, trace, opts)
+            Nav::Executor.navigate_to(bot, target_pos, trace, opts, deadline: deadline)
             bot.stop_moving
 
             200.times do
@@ -541,7 +546,10 @@ module RosegoldDragon
           step : PlanStep,
           memory : Brain::Memory?,
           trace : Telemetry::Trace?,
+          deadline : Time::Instant,
         ) : {Bool, String}
+          return {false, "timeout"} if Time.instant >= deadline
+
           cell_vec = Rosegold::Vec3i.new(step.pos.x, step.pos.y, step.pos.z)
           current = bot.block_at(cell_vec).try(&.name.lchop("minecraft:"))
           return {true, "already_obsidian"} if current == "obsidian"
@@ -563,19 +571,23 @@ module RosegoldDragon
             unless dump_water_safely(bot, step.pos, trace)
               return {false, "water_dump_failed"}
             end
-            lava_exec = Fluids.collect(bot, "lava", trace: trace, memory: memory, max_radius: 48, max_time_s: 240)
+            return {false, "timeout"} if Time.instant >= deadline
+            lava_budget_s = (deadline - Time.instant).total_seconds.to_i32.clamp(10, 120)
+            lava_exec = Fluids.collect(bot, "lava", trace: trace, memory: memory, max_radius: 48, max_time_s: lava_budget_s)
             unless lava_exec.ok
               reason = lava_exec.details["reason"]?.try(&.as_s?) || "unknown"
-              # Clear stale lava_pool waypoint when pathfinding fails so the
+              # Clear stale lava_pool waypoint when collection fails so the
               # planner searches for lava in a new direction next turn.
-              memory.try(&.delete("lava_pool")) if reason == "no_path" || reason == "timeout"
+              memory.try(&.delete("lava_pool")) if STALE_LAVA_REASONS.includes?(reason)
               return {false, "lava_collect_failed:#{reason}"}
             end
           when :collect_lava
-            lava_exec = Fluids.collect(bot, "lava", trace: trace, memory: memory, max_radius: 48, max_time_s: 240)
+            return {false, "timeout"} if Time.instant >= deadline
+            lava_budget_s = (deadline - Time.instant).total_seconds.to_i32.clamp(10, 120)
+            lava_exec = Fluids.collect(bot, "lava", trace: trace, memory: memory, max_radius: 48, max_time_s: lava_budget_s)
             unless lava_exec.ok
               reason = lava_exec.details["reason"]?.try(&.as_s?) || "unknown"
-              memory.try(&.delete("lava_pool")) if reason == "no_path" || reason == "timeout"
+              memory.try(&.delete("lava_pool")) if STALE_LAVA_REASONS.includes?(reason)
               return {false, "lava_collect_failed:#{reason}"}
             end
           when :ready
@@ -590,7 +602,7 @@ module RosegoldDragon
           # Navigate near cell (pillar if needed for top rows).
           if (cell_vec.centered_3d - bot.eyes).length > 4.2
             opts = Nav::PathOptions.new(allow_dig: false, allow_bridge: true, allow_pillar: true, goal_tolerance: 2)
-            Nav::Executor.navigate_to(bot, step.pos, trace, opts)
+            Nav::Executor.navigate_to(bot, step.pos, trace, opts, deadline: deadline)
           end
 
           unless Fluids.place(bot, "lava", step.pos, bvec, face, trace: trace)
@@ -598,7 +610,9 @@ module RosegoldDragon
           end
 
           if bot.inventory.count("water_bucket") <= 0
-            water_exec = Fluids.collect(bot, "water", trace: trace, memory: memory, max_radius: 48, max_time_s: 45)
+            return {false, "timeout"} if Time.instant >= deadline
+            water_budget_s = (deadline - Time.instant).total_seconds.to_i32.clamp(10, 45)
+            water_exec = Fluids.collect(bot, "water", trace: trace, memory: memory, max_radius: 48, max_time_s: water_budget_s)
             return {false, "water_collect_failed"} unless water_exec.ok
           end
 

@@ -95,4 +95,62 @@ describe RosegoldDragon::Skills::Fluids do
       RosegoldDragon::Skills::Fluids.stale_lava_waypoint?(wp, 140.0, 40.0, -48.0, 0, scan_radius: 16).should be_false
     end
   end
+
+  describe ".blocking_blocks_on_ray" do
+    it "returns empty for a clear ray" do
+      world = RosegoldDragon::Nav::InMemoryWorldView.new(ground_y: 20)
+      world.set(9, 22, -40, "lava")
+      blockers = RosegoldDragon::Skills::Fluids.blocking_blocks_on_ray(
+        world,
+        9.3, 23.62, -41.3,
+        RosegoldDragon::Nav::BlockPos.new(9, 22, -40),
+      )
+      blockers.should be_empty
+    end
+
+    it "returns a 1-block wall at eye level blocking the ray" do
+      world = RosegoldDragon::Nav::InMemoryWorldView.new(ground_y: 20)
+      world.set(9, 22, -40, "lava")
+      world.set(9, 23, -41, "stone")
+      blockers = RosegoldDragon::Skills::Fluids.blocking_blocks_on_ray(
+        world,
+        9.3, 23.62, -41.3,
+        RosegoldDragon::Nav::BlockPos.new(9, 22, -40),
+      )
+      blockers.should eq([RosegoldDragon::Nav::BlockPos.new(9, 23, -41)])
+    end
+
+    it "excludes the target block itself even when solid" do
+      world = RosegoldDragon::Nav::InMemoryWorldView.new(ground_y: 20)
+      world.set(5, 23, 0, "stone")
+      blockers = RosegoldDragon::Skills::Fluids.blocking_blocks_on_ray(
+        world,
+        2.5, 23.62, 0.5,
+        RosegoldDragon::Nav::BlockPos.new(5, 23, 0),
+      )
+      blockers.should be_empty
+    end
+  end
+
+  describe ".lava_beneath_column?" do
+    it "returns true for direct lava at y-1" do
+      world = RosegoldDragon::Nav::InMemoryWorldView.new(ground_y: 10)
+      world.set(0, 19, 0, "lava")
+      RosegoldDragon::Skills::Fluids.lava_beneath_column?(world, 0, 20, 0).should be_true
+    end
+
+    it "returns true for air at y-1 over lava at y-2" do
+      world = RosegoldDragon::Nav::InMemoryWorldView.new(ground_y: 10)
+      world.set(0, 19, 0, "air")
+      world.set(0, 18, 0, "flowing_lava")
+      RosegoldDragon::Skills::Fluids.lava_beneath_column?(world, 0, 20, 0).should be_true
+    end
+
+    it "returns false when solid stone at y-1 shields lava at y-2" do
+      world = RosegoldDragon::Nav::InMemoryWorldView.new(ground_y: 10)
+      world.set(0, 19, 0, "stone")
+      world.set(0, 18, 0, "lava")
+      RosegoldDragon::Skills::Fluids.lava_beneath_column?(world, 0, 20, 0).should be_false
+    end
+  end
 end

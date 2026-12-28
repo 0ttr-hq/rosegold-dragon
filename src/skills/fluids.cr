@@ -108,6 +108,56 @@ module RosegoldDragon
         properties["level"]? == "0"
       end
 
+      def self.blocking_blocks_on_ray(
+        world : Nav::WorldView,
+        eyes_x : Float64,
+        eyes_y : Float64,
+        eyes_z : Float64,
+        target : Nav::BlockPos,
+      ) : Array(Nav::BlockPos)
+        dx = (target.x + 0.5) - eyes_x
+        dy = (target.y + 0.5) - eyes_y
+        dz = (target.z + 0.5) - eyes_z
+        dist = Math.sqrt(dx * dx + dy * dy + dz * dz)
+        return [] of Nav::BlockPos if dist <= 1e-6
+
+        steps = Math.max((dist / 0.25).ceil.to_i, 1)
+        blockers = [] of Nav::BlockPos
+        seen = Set(Nav::BlockPos).new
+
+        (1...steps).each do |i|
+          t = i.to_f64 / steps
+          bx = (eyes_x + dx * t).floor.to_i
+          by = (eyes_y + dy * t).floor.to_i
+          bz = (eyes_z + dz * t).floor.to_i
+          pos = Nav::BlockPos.new(bx, by, bz)
+          next if pos == target || seen.includes?(pos)
+          seen.add(pos)
+          blockers << pos if world.solid?(pos)
+        end
+
+        blockers
+      end
+
+      def self.lava_beneath_column?(
+        world : Nav::WorldView,
+        x : Int32,
+        y : Int32,
+        z : Int32,
+        max_depth : Int32 = 4,
+      ) : Bool
+        1.upto(max_depth) do |depth|
+          cy = y - depth
+          break if cy < world.min_y
+          name = world.block_name(x, cy, z)
+          next unless name
+          clean = name.lchop("minecraft:")
+          return true if clean == "lava" || clean == "flowing_lava"
+          return false unless Nav::WorldView.non_solid_block?(clean)
+        end
+        false
+      end
+
       {% if @top_level.has_constant?("Rosegold") %}
         def self.find_source_blocks(bot, fluid : String, radius : Int32 = 48, limit : Int32 = 32) : Array(Rosegold::Vec3i)
           clean = fluid.lchop("minecraft:")
@@ -227,7 +277,7 @@ module RosegoldDragon
                     goal_tolerance: 1,
                     hazard_profile: profile,
                   )
-                  Nav::Executor.navigate_to(bot, goal, trace, walk_opts)
+                  Nav::Executor.navigate_to(bot, goal, trace, walk_opts, deadline: deadline)
                 end
               else
                 goal = Nav::BlockPos.new(active_src.x, active_src.y, active_src.z)
@@ -240,7 +290,7 @@ module RosegoldDragon
                   goal_tolerance: 3,
                   hazard_profile: profile,
                 )
-                Nav::Executor.navigate_to(bot, goal, trace, opts)
+                Nav::Executor.navigate_to(bot, goal, trace, opts, deadline: deadline)
               end
 
               attempted, cur_inv, cur_blk, ok_result = try_collect_from_source(bot, active_src, clean, filled_item, attempts)
@@ -252,6 +302,8 @@ module RosegoldDragon
 
               failure_reason = if attempted
                                  "use_failed"
+                               elsif (active_src.centered_3d - bot.eyes).length <= 4.5
+                                 "no_los"
                                elsif approach_status == :no_path && (active_src.centered_3d - bot.location).length > 6.0
                                  "no_path"
                                else
@@ -276,8 +328,8 @@ module RosegoldDragon
                 goal_tolerance: 1,
                 hazard_profile: profile,
               )
-              nav_ok = Nav::Executor.navigate_to(bot, goal, trace, walk_opts)
-              unless nav_ok
+              nav_ok = Nav::Executor.navigate_to(bot, goal, trace, walk_opts, deadline: deadline)
+              unless nav_ok || Time.instant >= deadline
                 dig_opts = Nav::PathOptions.new(
                   allow_dig: true,
                   allow_bridge: true,
@@ -287,7 +339,7 @@ module RosegoldDragon
                   goal_tolerance: 1,
                   hazard_profile: profile,
                 )
-                nav_ok = Nav::Executor.navigate_to(bot, goal, trace, dig_opts)
+                nav_ok = Nav::Executor.navigate_to(bot, goal, trace, dig_opts, deadline: deadline)
               end
 
               attempted, cur_inv, cur_blk, ok_result = try_collect_from_source(bot, active_src, clean, filled_item, attempts)
@@ -299,6 +351,8 @@ module RosegoldDragon
 
               failure_reason = if attempted
                                  "use_failed"
+                               elsif (active_src.centered_3d - bot.eyes).length <= 4.5
+                                 "no_los"
                                elsif !nav_ok
                                  "no_path"
                                else
@@ -367,7 +421,7 @@ module RosegoldDragon
             )
 
             if path = Nav::AStar.find_path(world, from, to, full_opts)
-              Nav::Executor.follow(bot, path, trace, to, full_opts)
+              Nav::Executor.follow(bot, path, trace, to, full_opts, deadline: deadline)
             else
               wp = approach_waypoint(from, to, max_leg: 16, max_drop: 8)
               if wp != to
@@ -381,7 +435,7 @@ module RosegoldDragon
                   goal_tolerance: 3,
                   hazard_profile: profile,
                 )
-                Nav::Executor.navigate_to(bot, wp, trace, leg_opts)
+                Nav::Executor.navigate_to(bot, wp, trace, leg_opts, deadline: deadline)
               end
             end
 
@@ -565,34 +619,68 @@ module RosegoldDragon
         end
 
         # Check if bot has clear line-of-sight to a block (no solid blocks in
-        # the way).  Uses a simple column check for the common underground-lava
-        # case where the source is directly below.
+        # the way).
         private def self.has_line_of_sight?(bot, target : Rosegold::Vec3i) : Bool
           eyes = bot.eyes
-          dx = (target.x + 0.5) - eyes.x
-          dy = (target.y + 0.5) - eyes.y
-          dz = (target.z + 0.5) - eyes.z
-          dist = Math.sqrt(dx * dx + dy * dy + dz * dz)
-          return true if dist < 1.5
-          steps = (dist * 2).ceil.to_i
-          steps = Math.max(steps, 2)
-          (1...steps).each do |i|
-            t = i.to_f64 / steps
-            cx = eyes.x + dx * t
-            cy = eyes.y + dy * t
-            cz = eyes.z + dz * t
-            bx = cx.floor.to_i
-            by = cy.floor.to_i
-            bz = cz.floor.to_i
-            vec = Rosegold::Vec3i.new(bx, by, bz)
-            next if vec == target # the target itself is fine
+          world = Nav::RosegoldWorldView.new(bot)
+          blocking_blocks_on_ray(
+            world,
+            eyes.x,
+            eyes.y,
+            eyes.z,
+            Nav::BlockPos.new(target.x, target.y, target.z),
+          ).empty?
+        end
+
+        # Clear solid blocks obstructing line-of-sight from the bot's eyes to
+        # the fluid source block, skipping any block supporting the bot's feet,
+        # unbreakable/hazard blocks, or blocks with lava directly above them.
+        private def self.clear_line_of_sight(bot, src : Rosegold::Vec3i, trace : Telemetry::Trace?) : Bool
+          world = Nav::RosegoldWorldView.new(bot)
+          eyes = bot.eyes
+          target = Nav::BlockPos.new(src.x, src.y, src.z)
+          blockers = blocking_blocks_on_ray(world, eyes.x, eyes.y, eyes.z, target)
+          return true if blockers.empty?
+
+          feet = bot.location.block
+          dug = 0
+
+          blockers.each do |bpos|
+            break if dug >= 6 || !bot.connected? || bot.dead?
+            next if bpos.x == feet.x && bpos.z == feet.z && bpos.y <= feet.y - 1
+
+            vec = Rosegold::Vec3i.new(bpos.x, bpos.y, bpos.z)
             blk = bot.block_at(vec)
             next unless blk
             name = blk.name.lchop("minecraft:")
             next if Nav::WorldView.non_solid_block?(name)
-            return false
+            next unless Nav::Hazards.breakable?(name)
+
+            above_name = world.block_name(bpos.x, bpos.y + 1, bpos.z).try(&.lchop("minecraft:"))
+            next if above_name == "lava" || above_name == "flowing_lava"
+
+            InventoryMgr.equip_best_tool(bot, blk.name)
+            bot.look_at(vec.centered_3d)
+            est = begin
+              bot.estimated_break_ticks(blk.name)
+            rescue
+              80
+            end
+            begin
+              bot.start_digging
+              (est + 25).times do
+                break unless bot.connected?
+                bot.wait_tick
+                chk = bot.block_at(vec)
+                break if chk.nil? || Nav::WorldView.non_solid_block?(chk.name)
+              end
+            ensure
+              bot.stop_digging if bot.connected?
+            end
+            dug += 1
           end
-          true
+
+          has_line_of_sight?(bot, src)
         end
 
         # Dig a 1-wide shaft from the bot down towards the lava source, creating
@@ -604,23 +692,16 @@ module RosegoldDragon
           return false if (src.x - feet.x).abs > 1 || (src.z - feet.z).abs > 1
           target_y = src.y + 1 # stop one above the lava
           y = feet.y - 1       # start below current feet
+          world = Nav::RosegoldWorldView.new(bot)
           dug = 0
           while y >= target_y && bot.connected? && !bot.dead? && dug < 12
             pos = Rosegold::Vec3i.new(feet.x, y, feet.z)
 
-            # Safety: check the block directly beneath the one we are about to
-            # dig.  If it is lava (or air over lava), breaking the current block
+            # Safety: check the column beneath the block we are about to dig.
+            # If it is lava (or air over lava), breaking the current block
             # would drop the bot into the lava pool.  Stop early so the bot
             # stays on solid ground with line-of-sight to the source.
-            below = Rosegold::Vec3i.new(feet.x, y - 1, feet.z)
-            below_blk = bot.block_at(below)
-            if below_blk
-              below_name = below_blk.name.lchop("minecraft:")
-              if below_name == "lava" || below_name == "flowing_lava"
-                # The block beneath what we would dig is lava; stop here.
-                break
-              end
-            end
+            break if lava_beneath_column?(world, feet.x, y, feet.z)
 
             blk = bot.block_at(pos)
             if blk
@@ -660,14 +741,20 @@ module RosegoldDragon
           attempts : Int32,
         ) : {Bool, Bool, Bool, ToolExecution?}
           return {false, false, false, nil} unless (src.centered_3d - bot.eyes).length <= 4.5
-          return {false, false, false, nil} unless bot.inventory.pick("bucket")
+          return {false, false, false, nil} if bot.inventory.count("bucket") <= 0
 
-          # If no line-of-sight (underground lava), dig a shaft to expose it.
+          # If no line-of-sight, clear blocking blocks along the ray first;
+          # only fall back to digging a vertical shaft if LOS is still blocked.
           unless has_line_of_sight?(bot, src)
-            dig_shaft_to_expose(bot, src, nil)
+            clear_line_of_sight(bot, src, nil)
+            unless has_line_of_sight?(bot, src)
+              dig_shaft_to_expose(bot, src, nil)
+            end
             # Re-check: still no LOS means we can't collect from here.
             return {false, false, false, nil} unless has_line_of_sight?(bot, src)
           end
+
+          return {false, false, false, nil} unless bot.inventory.pick("bucket")
 
           buckets_before = bot.inventory.count("bucket")
           filled_before = bot.inventory.count(filled_item)
@@ -723,12 +810,16 @@ module RosegoldDragon
             next unless Nav::WorldView.non_solid_block?(feet) && Nav::WorldView.non_solid_block?(head)
             positions << cand
           end
+          world = Nav::RosegoldWorldView.new(bot)
+          target = Nav::BlockPos.new(source.x, source.y, source.z)
           bot_loc = bot.location
           positions.sort_by do |cand|
+            blockers = blocking_blocks_on_ray(world, cand.x + 0.5, cand.y + 1.62, cand.z + 0.5, target)
             dx = (cand.x + 0.5) - bot_loc.x
             dy = cand.y.to_f64 - bot_loc.y
             dz = (cand.z + 0.5) - bot_loc.z
-            dx * dx + dy * dy + dz * dz
+            dist_sq = dx * dx + dy * dy + dz * dz
+            {blockers.size, dist_sq}
           end
         end
       {% end %}

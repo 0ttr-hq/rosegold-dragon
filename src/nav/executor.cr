@@ -15,7 +15,11 @@ module RosegoldDragon
         goal : BlockPos,
         trace : Telemetry::Trace? = nil,
         options : PathOptions = PathOptions.new,
+        deadline : Time::Instant? = nil,
       ) : Bool
+        effective_deadline = deadline || (Time.instant + 60.seconds)
+        return false if Time.instant >= effective_deadline
+
         world = RosegoldWorldView.new(bot)
         feet_vec = bot.location.block
         start = BlockPos.new(feet_vec.x, feet_vec.y, feet_vec.z)
@@ -29,7 +33,7 @@ module RosegoldDragon
         path = AStar.find_path(world, start, goal, effective_opts)
         return false unless path
 
-        follow(bot, path, trace, goal, effective_opts, replan_depth: 0)
+        follow(bot, path, trace, goal, effective_opts, replan_depth: 0, deadline: effective_deadline)
       end
 
       def self.follow(
@@ -39,17 +43,20 @@ module RosegoldDragon
         goal : BlockPos,
         options : PathOptions = PathOptions.new,
         replan_depth : Int32 = 0,
+        deadline : Time::Instant? = nil,
       ) : Bool
         return true if path.empty?
 
         path.each do |step|
+          return false if deadline && Time.instant >= deadline
           return false unless bot.connected?
           return false if bot.dead?
 
           interrupt = Skills::Safety.check_and_react(bot, trace)
           if interrupt != Skills::Safety::InterruptKind::None
+            return false if deadline && Time.instant >= deadline
             if replan_depth < MAX_REPLANS
-              return replan_and_follow(bot, trace, goal, options, replan_depth + 1)
+              return replan_and_follow(bot, trace, goal, options, replan_depth + 1, deadline: deadline)
             end
             return false
           end
@@ -59,8 +66,9 @@ module RosegoldDragon
           rescue Rosegold::Physics::MovementStuck
             clear_obstructing_leaves(bot)
             nudge_unstuck(bot)
+            return false if deadline && Time.instant >= deadline
             if replan_depth < MAX_REPLANS
-              return replan_and_follow(bot, trace, goal, options, replan_depth + 1)
+              return replan_and_follow(bot, trace, goal, options, replan_depth + 1, deadline: deadline)
             end
             return false
           end
@@ -77,7 +85,9 @@ module RosegoldDragon
         goal : BlockPos,
         options : PathOptions,
         next_depth : Int32,
+        deadline : Time::Instant? = nil,
       ) : Bool
+        return false if deadline && Time.instant >= deadline
         return false unless bot.connected? && !bot.dead?
         world = RosegoldWorldView.new(bot)
         feet_vec = bot.location.block
@@ -87,7 +97,7 @@ module RosegoldDragon
         new_path = AStar.find_path(world, new_start, goal, options)
         return false unless new_path
 
-        follow(bot, new_path, trace, goal, options, replan_depth: next_depth)
+        follow(bot, new_path, trace, goal, options, replan_depth: next_depth, deadline: deadline)
       end
 
       private def self.execute_step(bot, step : Step, options : PathOptions = PathOptions.new) : Nil
